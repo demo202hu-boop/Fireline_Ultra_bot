@@ -2947,7 +2947,6 @@ https://mk-lode-new-default-rtdb.firebaseio.com
 https://guha-cb1f2-default-rtdb.firebaseio.com
 https://tjyjj-25cc5-default-rtdb.firebaseio.com
 https://aghnu-1b3af-default-rtdb.firebaseio.com
-https://bk-chandan-default-rtdb.firebaseio.com
 https://rahul-panel-setup-default-rtdb.firebaseio.com
 https://prince-f39b1-default-rtdb.firebaseio.com
 https://admin-panel-3c259-default-rtdb.firebaseio.com
@@ -4573,7 +4572,6 @@ https://ragakav-a6337-default-rtdb.firebaseio.com
 https://sonihhjh-8185b-default-rtdb.firebaseio.com
 https://hehhehaha-19ccc-default-rtdb.firebaseio.com
 https://pm-kishan-28jv-default-rtdb.firebaseio.com
-https://pm-kis-79525-default-rtdb.firebaseio.com
 https://do-admin-v23-2c212-default-rtdb.firebaseio.com
 https://hack-mod-vi-default-rtdb.firebaseio.com
 https://ravindra-76776-default-rtdb.firebaseio.com
