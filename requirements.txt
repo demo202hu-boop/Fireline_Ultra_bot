@@ -1,0 +1,5 @@
+# Only 2 dependencies — keeps Railway free install fast and RAM low.
+# python-telegram-bot v21 (polling, no webhook server needed)
+# aiohttp (async Firebase fetching + tiny /healthz server)
+python-telegram-bot[rate-limiter]==21.6
+aiohttp==3.10.11
