@@ -117,10 +117,10 @@ SCAN_STREAM_FILE = DATA_DIR / "scan_stream.ndjson"
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "8490710654:AAFWsCQKt-VH19FH9DPcMzwQGMEd6jBX9xE").strip()
 OWNER_ID = int(os.environ["OWNER_ID"]) if os.environ.get("OWNER_ID", "").strip().isdigit() else 0
 PORT = int(os.environ.get("PORT", "8080"))
-# Optimized for 4-core CPU & 16GB RAM: payloads <= RAM_PARSE_LIMIT_MB (150 MB)
+# Unlimited by default (MAX_BYTES_MB=0); payloads <= RAM_PARSE_LIMIT_MB (150 MB)
 # use fast C json.loads() + multi-core scanning; larger ones stream cleanly.
-MAX_BYTES_MB = int(os.environ.get("MAX_BYTES_MB", "500"))
-MAX_BYTES = MAX_BYTES_MB * 1024 * 1024
+MAX_BYTES_MB = int(os.environ.get("MAX_BYTES_MB", "0"))
+MAX_BYTES = MAX_BYTES_MB * 1024 * 1024 if MAX_BYTES_MB > 0 else 0
 RAM_PARSE_LIMIT_MB = int(os.environ.get("RAM_PARSE_LIMIT_MB", "150"))
 RAM_PARSE_LIMIT = RAM_PARSE_LIMIT_MB * 1024 * 1024
 STREAM_ENTRY_LIMIT = 2 * 1024 * 1024  # max 2 MB per buffered sub-object in streaming mode
@@ -739,7 +739,7 @@ async def fetch_and_scan_json(url: str, timeout_seconds: float, search: str, day
             try:
                 async for chunk in resp.content.iter_chunked(CHUNK):
                     total += len(chunk)
-                    if total > MAX_BYTES:
+                    if MAX_BYTES > 0 and total > MAX_BYTES:
                         chunks.clear()
                         if scanner and scanner.matches:
                             return scanner.matches, total
@@ -828,7 +828,7 @@ async def _read_text(resp: aiohttp.ClientResponse) -> tuple[str, int]:
     async for chunk in resp.content.iter_chunked(CHUNK):
         chunks.append(chunk)
         total += len(chunk)
-        if total > MAX_BYTES:
+        if MAX_BYTES > 0 and total > MAX_BYTES:
             chunks.clear()
             raise SlowReadError()
     raw = b"".join(chunks)
@@ -928,17 +928,31 @@ async def scan_one(idx: int, url: str, search: str, days: int, timeout_seconds: 
     payload = None
     try:
         probe_started = time.monotonic()
-        await fetch_json(endpoint_for(url, shallow=True), timeout_seconds, "probe", session=session)
+        for attempt in range(3):
+            try:
+                await fetch_json(endpoint_for(url, shallow=True), timeout_seconds, "probe", session=session)
+                break
+            except ConnectionError:
+                if attempt == 2:
+                    raise
+                await asyncio.sleep(0.3 * (attempt + 1))
         probe_ms = int((time.monotonic() - probe_started) * 1000)
         base.probeMs = probe_ms
         base.status = "loading"
         base.message = "Connection confirmed. Loading full database data…"
         await on_status(base)
-        full_matches, nbytes = await fetch_and_scan_json(
-            endpoint_for(url), timeout_seconds, search, days,
-            session=session, custom_start=custom_start, custom_end=custom_end,
-            heavy_sem=heavy_sem, cpu_pool=cpu_pool,
-        )
+        for attempt in range(3):
+            try:
+                full_matches, nbytes = await fetch_and_scan_json(
+                    endpoint_for(url), timeout_seconds, search, days,
+                    session=session, custom_start=custom_start, custom_end=custom_end,
+                    heavy_sem=heavy_sem, cpu_pool=cpu_pool,
+                )
+                break
+            except ConnectionError:
+                if attempt == 2:
+                    raise
+                await asyncio.sleep(0.3 * (attempt + 1))
         base.status = "found" if full_matches else "empty"
         base.matches = _slim_matches(full_matches)
         base.bytes = nbytes
@@ -981,8 +995,8 @@ async def run_scan(targets: list[str], search: str, days: int, workers: int, tim
     file_lock = asyncio.Lock()
     heavy_sem = asyncio.Semaphore(min(workers, MAX_CONCURRENT_HEAVY))
     connector = aiohttp.TCPConnector(
-        limit=max(workers * 3, 128),
-        limit_per_host=12,
+        limit=max(workers * 2, 64),
+        limit_per_host=8,
         ttl_dns_cache=600,
         enable_cleanup_closed=True,
     )
@@ -1491,7 +1505,7 @@ def settings_text() -> str:
             f"👷 Workers: <b>{s['workers']}</b> (1–{MAX_WORKERS})\n"
             f"⏱ Max read time: <b>{s['timeoutSeconds']}s</b> (20–180)\n"
             f"🎯 Max matches per DB: <b>{MAX_MATCHES}</b>\n"
-            f"📦 Size cap per DB: <b>{MAX_BYTES_MB} MB</b> (over this = slow){ram_line}\n\n"
+            f"📦 Size cap per DB: <b>{f'{MAX_BYTES_MB} MB' if MAX_BYTES_MB > 0 else 'Unlimited'}</b>{ram_line}\n\n"
             "Tap any button below to change filters, or use <code>/days</code>, <code>/workers</code>, <code>/timeout</code>.")
 
 
