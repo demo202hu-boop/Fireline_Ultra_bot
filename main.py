@@ -117,7 +117,55 @@ SCHEDULER_FILE = DATA_DIR / "scheduler.json"
 SCHEDULER_BUCKET_FILE = DATA_DIR / "scheduler_bucket.json"
 SCHEDULER_LOGS_FILE = DATA_DIR / "scheduler_logs.json"
 SCHEDULER_REPORT_FILE = DATA_DIR / "scheduler_last_report.txt"
+CUSTOM_EMOJIS_FILE = DATA_DIR / "custom_emojis.json"
 IST_OFFSET_SECONDS = 5 * 3600 + 1800
+
+# Optional Telegram Custom Premium Emoji IDs (19-digit IDs from @RawDataBot).
+# Override any key via data/custom_emojis.json; falls back cleanly to modern Unicode emojis.
+CUSTOM_EMOJIS: dict[str, str] = {
+    "fire": "",
+    "rocket": "",
+    "gem": "",
+    "bolt": "",
+    "radar": "",
+    "clock": "",
+    "shield": "",
+    "check": "",
+    "cross": "",
+    "warn": "",
+    "turtle": "",
+    "bucket": "",
+    "chart": "",
+    "search": "",
+    "db": "",
+    "spark": "",
+}
+_TG_EMOJI_STRIP_RE = re.compile(r"<tg-emoji\b[^>]*>(.*?)</tg-emoji>", re.IGNORECASE | re.DOTALL)
+
+
+def _load_custom_emojis() -> dict[str, str]:
+    merged = dict(CUSTOM_EMOJIS)
+    try:
+        data = json.loads(CUSTOM_EMOJIS_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            for k, v in data.items():
+                if isinstance(k, str) and isinstance(v, str):
+                    merged[k] = v.strip()
+    except Exception:
+        pass
+    return merged
+
+
+def pe(key: str, fallback: str) -> str:
+    """Render Telegram <tg-emoji> if a custom emoji ID is configured, else modern fallback."""
+    cid = _load_custom_emojis().get(key, "").strip()
+    if cid.isdigit():
+        return f'<tg-emoji emoji-id="{cid}">{fallback}</tg-emoji>'
+    return fallback
+
+
+def _strip_tg_emojis(text: str) -> str:
+    return _TG_EMOJI_STRIP_RE.sub(r"\1", text)
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "8490710654:AAFWsCQKt-VH19FH9DPcMzwQGMEd6jBX9xE").strip()
 OWNER_ID = int(os.environ["OWNER_ID"]) if os.environ.get("OWNER_ID", "").strip().isdigit() else 0
@@ -1586,12 +1634,21 @@ async def safe_edit_message(target, text: str, reply_markup=None):
             msg = str(exc).lower()
             if "message is not modified" in msg:
                 return True
+            if "custom_emoji" in msg or "tg-emoji" in msg or "document_invalid" in msg:
+                text = _strip_tg_emojis(text)
+                continue
             if "message to edit not found" in msg or "message can't be edited" in msg:
                 return False
             log.warning("BadRequest on edit_message_text: %s", exc)
             return False
         except RetryAfter as exc:
             await asyncio.sleep(float(exc.retry_after) + 0.5)
+        except BadRequest as exc:
+            msg = str(exc).lower()
+            if "custom_emoji" in msg or "tg-emoji" in msg or "document_invalid" in msg:
+                text = _strip_tg_emojis(text)
+                continue
+            return None
         except (TimedOut, NetworkError):
             if attempt == 2:
                 return False
@@ -1616,6 +1673,12 @@ async def safe_reply(update: Update, text: str, reply_markup=None):
             )
         except RetryAfter as exc:
             await asyncio.sleep(float(exc.retry_after) + 0.5)
+        except BadRequest as exc:
+            msg = str(exc).lower()
+            if "custom_emoji" in msg or "tg-emoji" in msg or "document_invalid" in msg:
+                text = _strip_tg_emojis(text)
+                continue
+            return None
         except (TimedOut, NetworkError):
             if attempt == 4:
                 return None
@@ -1717,26 +1780,29 @@ def scheduler_text() -> str:
     cfg = load_scheduler_config()
     bucket = load_scheduler_bucket()
     terms = parse_search_terms(cfg.get("search", ""))
-    status_str = "🟢 <b>RUNNING</b>" if cfg.get("enabled") else "🔴 <b>STOPPED</b>"
+    status_str = f"{pe('check', '🟢')} <b>ACTIVE (24/7)</b>" if cfg.get("enabled") else f"{pe('cross', '🔴')} <b>STOPPED</b>"
     next_str = ist_short_str(cfg["nextRunTs"]) if cfg.get("enabled") and cfg.get("nextRunTs") else "—"
     last_str = ist_short_str(cfg["lastRunTs"]) if cfg.get("lastRunTs") else "Never"
-    terms_preview = "\n".join(f"  • <code>{esc(t)}</code>" for t in terms[:6])
+    terms_preview = "\n".join(f"  ▸ <code>{esc(t)}</code>" for t in terms[:6])
     if len(terms) > 6:
         terms_preview += f"\n  <i>…and {len(terms) - 6} more</i>"
     if not terms_preview:
         terms_preview = "  <i>(none set)</i>"
     return (
-        f"⏰ <b>Auto-Scan Scheduler (IST)</b>\n"
-        f"Status: {status_str}\n"
-        f"🇮🇳 Now: <b>{esc(ist_short_str())}</b>\n"
-        f"⏭ Next run: <b>{esc(next_str)}</b>\n"
-        f"🕘 Last run: <b>{esc(last_str)}</b>\n\n"
-        f"🔎 <b>Matching Words ({len(terms)}):</b>\n{terms_preview}\n\n"
-        f"🕒 Window: <b>{esc(recency_label(cfg))}</b>\n"
-        f"⏱ Interval: <b>{esc(format_interval_label(cfg['intervalMinutes']))}</b> · "
-        f"Active: <b>{esc(cfg['activeHours'])} IST</b>\n"
-        f"👷 Workers: <b>{cfg['workers']}</b> · Max read: <b>{cfg['timeoutSeconds']}s</b>\n"
-        f"🪣 Dedup Bucket: <b>{len(bucket)}</b> device(s) saved"
+        f"{pe('clock', '⏱️')} <b>Auto-Scan Scheduler</b> · <code>IST</code>\n"
+        f"<blockquote>"
+        f"◈ Status: {status_str}\n"
+        f"◈ Now: <b>{esc(ist_short_str())}</b>\n"
+        f"◈ Next: <b>{esc(next_str)}</b>\n"
+        f"◈ Last: <b>{esc(last_str)}</b>"
+        f"</blockquote>\n"
+        f"{pe('search', '🔎')} <b>Matching Words ({len(terms)}):</b>\n{terms_preview}\n\n"
+        f"<blockquote>"
+        f"{pe('clock', '🕒')} Window: <b>{esc(recency_label(cfg))}</b>\n"
+        f"{pe('bolt', '⚡')} Interval: <b>{esc(format_interval_label(cfg['intervalMinutes']))}</b> · <b>{esc(cfg['activeHours'])} IST</b>\n"
+        f"{pe('rocket', '🚀')} Workers: <b>{cfg['workers']}</b> · Timeout: <b>{cfg['timeoutSeconds']}s</b>\n"
+        f"{pe('bucket', '🪣')} Bucket: <b>{len(bucket)}</b> device(s) saved"
+        f"</blockquote>"
     )
 
 
@@ -1780,6 +1846,31 @@ def scheduler_status_text(app: Application) -> str:
         next_line = "— (scheduler stopped)"
     last_ts = cfg.get("lastRunTs")
     last_line = esc(ist_now_str(last_ts)) if last_ts else "Never"
+
+    live_block = ""
+    live = app.bot_data.get("sched_live") if scanning_now else None
+    if isinstance(live, dict):
+        done_n = int(live.get("done", 0))
+        total_n = int(live.get("total", 0))
+        elapsed_now = max(0.1, time.monotonic() - float(live.get("started", time.monotonic())))
+        rate = done_n / elapsed_now
+        eta = format_eta((total_n - done_n) / rate) if rate > 0 else "…"
+        lc = live.get("counts", {})
+        last_h = live.get("lastHost", "")
+        last_st = live.get("lastStatus", "")
+        last_host_line = (
+            f"\nLast: {STATUS_EMOJI.get(last_st, '❓')} <code>{esc(last_h)}</code> — {esc(STATUS_LABEL.get(last_st, last_st))}"
+            if last_h else ""
+        )
+        live_block = (
+            f"\n\n<code>{progress_bar(done_n, total_n)}</code>\n"
+            f"📊 <b>{done_n} / {total_n}</b> · ⚡ {rate:.1f} db/s · ETA {eta}\n"
+            f"🆕 New: <b>{live.get('new', 0)}</b> · 🪣 Skipped: <b>{live.get('skipped', 0)}</b>\n"
+            f"✅ {lc.get('found', 0)} · 🟢 {lc.get('empty', 0)} · 🔒 {lc.get('protected', 0)} · "
+            f"🐢 {lc.get('slow', 0)} · ❌ {lc.get('dead', 0)} · ⚠️ {lc.get('error', 0)}"
+            f"{last_host_line}"
+        )
+
     last_summary = ""
     if logs:
         last_entry = logs[-1]
@@ -1788,15 +1879,18 @@ def scheduler_status_text(app: Application) -> str:
             f"🆕 New: <b>{last_entry.get('newHitsCount', 0)}</b> · 🪣 Skipped: <b>{last_entry.get('skippedBucketCount', 0)}</b>"
         )
     return (
-        f"📊 <b>Scheduler Status</b>\n\n"
-        f"⚙️ Job: {job_line}\n"
-        f"🔄 State: {scan_line}\n"
-        f"🇮🇳 Current IST: <b>{esc(ist_now_str(now_ts))}</b>\n"
-        f"⏭ Next run: {next_line}\n"
-        f"🕘 Last run: <b>{last_line}</b>{last_summary}\n\n"
-        f"⏱ Interval: <b>{esc(format_interval_label(cfg['intervalMinutes']))}</b> · "
-        f"Active: <b>{esc(cfg['activeHours'])} IST</b>\n"
-        f"🪣 Bucket: <b>{bucket_n}</b> device(s) saved"
+        f"{pe('chart', '📊')} <b>Scheduler Status</b>\n\n"
+        f"<blockquote>"
+        f"◈ Job: {job_line}\n"
+        f"◈ State: {scan_line}\n"
+        f"◈ Now: <b>{esc(ist_now_str(now_ts))}</b>\n"
+        f"◈ Next: {next_line}\n"
+        f"◈ Last: <b>{last_line}</b>{last_summary}"
+        f"</blockquote>"
+        f"{live_block}\n\n"
+        f"{pe('bolt', '⚡')} Interval: <b>{esc(format_interval_label(cfg['intervalMinutes']))}</b> · "
+        f"<b>{esc(cfg['activeHours'])} IST</b>\n"
+        f"{pe('bucket', '🪣')} Bucket: <b>{bucket_n}</b> device(s) saved"
     )
 
 
@@ -2506,6 +2600,12 @@ async def _send_bot_msg(app: Application, chat_id: Optional[int], text: str, rep
             )
         except RetryAfter as exc:
             await asyncio.sleep(float(exc.retry_after) + 0.5)
+        except BadRequest as exc:
+            msg = str(exc).lower()
+            if "custom_emoji" in msg or "tg-emoji" in msg or "document_invalid" in msg:
+                text = _strip_tg_emojis(text)
+                continue
+            return None
         except (TimedOut, NetworkError):
             if attempt == 3:
                 return None
@@ -2580,8 +2680,8 @@ async def run_scheduled_scan_once(app: Application, trigger: str = "auto") -> No
                 break
             url, dev, amts, _cnt = item
             try:
-                amt_line = f"\namount (<code>{esc(', '.join(amts))}</code>)" if amts else ""
-                msg_text = f"<code>{esc(url)}</code>\n<code>{esc(dev)}</code>{amt_line}"
+                amt_line = f"\n{pe('gem', '💎')} amount (<code>{esc(', '.join(amts))}</code>)" if amts else ""
+                msg_text = f"{pe('spark', '⚡')} <code>{esc(url)}</code>\n<code>{esc(dev)}</code>{amt_line}"
                 await _send_bot_msg(app, chat_id, msg_text)
                 await asyncio.sleep(0.35)
             except Exception as exc:
@@ -2591,54 +2691,23 @@ async def run_scheduled_scan_once(app: Application, trigger: str = "auto") -> No
 
     hit_sender_task = asyncio.create_task(sched_hit_sender())
 
-    progress_msg = None
-    edit_lock = asyncio.Lock()
-    edit_task: Optional[asyncio.Task] = None
-    last_edit = 0.0
-    retry_until = 0.0
-    last_text = ""
-    spinner_idx = 0
-    done_count = 0
     live_counts = {"found": 0, "empty": 0, "protected": 0, "slow": 0, "dead": 0, "error": 0}
-
-    async def _do_edit_sched_progress(text: str):
-        nonlocal last_edit, retry_until, last_text
-        if not progress_msg:
-            return
-        async with edit_lock:
-            if text == last_text:
-                return
-            try:
-                await progress_msg.edit_text(
-                    text,
-                    parse_mode=ParseMode.HTML,
-                    disable_web_page_preview=True,
-                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🛑 Stop", callback_data="menu:stop")]]),
-                )
-                last_edit = time.monotonic()
-                last_text = text
-            except RetryAfter as exc:
-                retry_until = time.monotonic() + float(exc.retry_after) + 0.5
-            except BadRequest:
-                pass
-            except (TimedOut, NetworkError):
-                pass
+    app.bot_data["sched_live"] = {
+        "done": 0,
+        "total": len(targets),
+        "started": started_mono,
+        "counts": live_counts,
+        "new": 0,
+        "skipped": 0,
+        "lastHost": "",
+        "lastStatus": "",
+    }
 
     try:
-        progress_msg = await _send_bot_msg(
-            app, chat_id,
-            f"⏰ <b>Scheduler Scan Started</b> ({esc(ist_short_str(started_ts))})\n"
-            f"🗄 Targets: <b>{len(targets)}</b> · 👷 Workers: <b>{workers}</b>\n"
-            f"🔎 Words: <code>{esc(terms_label)}</code>\n"
-            f"🕒 Window: <b>{esc(win_label)}</b> · Bucket: <b>{len(bucket)}</b> saved\n"
-            f"<code>{progress_bar(0, len(targets))}</code>",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🛑 Stop", callback_data="menu:stop")]]),
-        )
-
         async def progress_cb(result=None, done=None, total=None, heartbeat=None):
-            nonlocal skipped_bucket_count, spinner_idx, done_count, edit_task
+            nonlocal skipped_bucket_count
+            live_state = app.bot_data.get("sched_live")
             if done is not None:
-                done_count = done
                 if result is not None and result.status in live_counts:
                     live_counts[result.status] += 1
                 if result is not None and result.status == "found":
@@ -2666,35 +2735,13 @@ async def run_scheduled_scan_once(app: Application, trigger: str = "auto") -> No
                             "timeIst": now_str,
                         })
                         hit_queue.put_nowait((result.url, dev, amts, cnt))
-
-            now = time.monotonic()
-            if now < retry_until or not progress_msg:
-                return
-            if heartbeat is None and (now - last_edit) < 4.0:
-                return
-            if edit_lock.locked() or (edit_task is not None and not edit_task.done()):
-                return
-            spinner = SPINNER_FRAMES[spinner_idx % len(SPINNER_FRAMES)]
-            spinner_idx += 1
-            elapsed_now = max(0.1, now - started_mono)
-            rate = done_count / elapsed_now
-            eta = format_eta((len(targets) - done_count) / rate) if rate > 0 else "…"
-            stop_note = "\n🛑 <b>Stopping…</b> finishing active requests" if stop.is_set() else ""
-            last_line = ""
-            if result is not None:
-                last_line = f"\nLast: {STATUS_EMOJI.get(result.status,'❓')} <code>{esc(result.host)}</code> — {esc(STATUS_LABEL.get(result.status, result.status))}"
-            hb_line = f"\n💬 <i>{esc(heartbeat)}</i>" if heartbeat else ""
-            text = (
-                f"{spinner} <b>Scheduler Scanning</b> (<code>{esc(terms_label[:40])}</code>)\n"
-                f"<code>{progress_bar(done_count, len(targets))}</code>\n"
-                f"📊 <b>{done_count} / {len(targets)}</b> · ⚡ {rate:.1f} db/s · ETA {eta}\n"
-                f"🆕 New: <b>{len(run_new_hits)}</b> · 🪣 Skipped: <b>{skipped_bucket_count}</b>\n"
-                f"✅ {live_counts['found']} · 🟢 {live_counts['empty']} · 🔒 {live_counts['protected']} · "
-                f"🐢 {live_counts['slow']} · ❌ {live_counts['dead']} · ⚠️ {live_counts['error']}"
-                f"{stop_note}{hb_line}{last_line}"
-            )
-            if text != last_text:
-                edit_task = asyncio.create_task(_do_edit_sched_progress(text))
+                if isinstance(live_state, dict):
+                    live_state["done"] = done
+                    live_state["new"] = len(run_new_hits)
+                    live_state["skipped"] = skipped_bucket_count
+                    if result is not None:
+                        live_state["lastHost"] = result.host
+                        live_state["lastStatus"] = result.status
 
         results = await run_scan(
             targets, cfg["search"], days, workers, timeout_seconds,
@@ -2702,10 +2749,9 @@ async def run_scheduled_scan_once(app: Application, trigger: str = "auto") -> No
             custom_start=custom_start, custom_end=custom_end,
         )
     finally:
-        if edit_task is not None and not edit_task.done():
-            await asyncio.gather(edit_task, return_exceptions=True)
         await hit_queue.put(None)
         await asyncio.gather(hit_sender_task, return_exceptions=True)
+        app.bot_data.pop("sched_live", None)
         app.bot_data["scan_running"] = False
         app.bot_data["scheduler_scanning"] = False
         app.bot_data.pop("scan_stop", None)
@@ -2764,22 +2810,37 @@ async def scheduler_loop(app: Application):
     log.info("Scheduler background loop started.")
     try:
         while True:
-            cfg = load_scheduler_config()
-            if not cfg.get("enabled"):
-                break
-            now_ts = time.time()
-            next_ts = cfg.get("nextRunTs")
-            if not next_ts:
-                next_ts = now_ts + cfg["intervalMinutes"] * 60
-                cfg["nextRunTs"] = next_ts
-                save_scheduler_config(cfg)
-            if now_ts >= float(next_ts):
-                if is_within_ist_window(cfg.get("activeHours", "24/7"), now_ts):
-                    await run_scheduled_scan_once(app, trigger="auto")
-                else:
-                    cfg["nextRunTs"] = now_ts + min(cfg["intervalMinutes"], 15) * 60
+            try:
+                cfg = load_scheduler_config()
+                if not cfg.get("enabled"):
+                    break
+                now_ts = time.time()
+                interval_sec = cfg["intervalMinutes"] * 60
+                next_ts = cfg.get("nextRunTs")
+                if not next_ts:
+                    next_ts = now_ts + interval_sec
+                    cfg["nextRunTs"] = next_ts
                     save_scheduler_config(cfg)
-            await asyncio.sleep(5)
+                if now_ts >= float(next_ts):
+                    # Always advance nextRunTs to the next future slot first so we never double-fire or stall
+                    next_slot = float(next_ts) + interval_sec
+                    while next_slot <= now_ts:
+                        next_slot += interval_sec
+                    cfg["nextRunTs"] = next_slot
+                    save_scheduler_config(cfg)
+
+                    if app.bot_data.get("scan_running"):
+                        log.info("Scheduler slot skipped: a scan is already running. Next run at %s", ist_now_str(next_slot))
+                    elif is_within_ist_window(cfg.get("activeHours", "24/7"), now_ts):
+                        log.info("Scheduler triggering automatic scan at %s", ist_now_str(now_ts))
+                        await run_scheduled_scan_once(app, trigger="auto")
+                    else:
+                        log.info("Scheduler slot skipped (outside IST active hours %s).", cfg.get("activeHours"))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.exception("Scheduler loop error (continuing): %s", exc)
+            await asyncio.sleep(3)
     except asyncio.CancelledError:
         log.info("Scheduler background loop stopped.")
         raise
@@ -3052,18 +3113,24 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 cfg_c["chatId"] = update.effective_chat.id
                 save_scheduler_config(cfg_c)
         if action == "menu":
+            if load_scheduler_config().get("enabled"):
+                ensure_scheduler_task(context.application)
             await safe_answer_query(query)
             await safe_edit_message(query, scheduler_text(), reply_markup=scheduler_menu_markup())
         elif action == "status":
+            if load_scheduler_config().get("enabled"):
+                ensure_scheduler_task(context.application)
             await safe_answer_query(query)
+            status_rows = [
+                [InlineKeyboardButton("🔄 Refresh Status", callback_data="sched:status"),
+                 InlineKeyboardButton("🛑 Stop Scan" if context.application.bot_data.get("scheduler_scanning") else "⚡ Run Now",
+                                      callback_data="menu:stop" if context.application.bot_data.get("scheduler_scanning") else "sched:run_now")],
+                [InlineKeyboardButton("⬅️ Back to Scheduler", callback_data="sched:menu")],
+            ]
             await safe_edit_message(
                 query,
                 scheduler_status_text(context.application),
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("🔄 Refresh Status", callback_data="sched:status"),
-                     InlineKeyboardButton("⚡ Run Now", callback_data="sched:run_now")],
-                    [InlineKeyboardButton("⬅️ Back to Scheduler", callback_data="sched:menu")],
-                ]),
+                reply_markup=InlineKeyboardMarkup(status_rows),
             )
         elif action == "start_job":
             cfg = load_scheduler_config()
