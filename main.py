@@ -113,6 +113,11 @@ SETTINGS_FILE = DATA_DIR / "settings.json"
 LAST_SCAN_FILE = DATA_DIR / "last_scan.json"
 LAST_REPORT_FILE = DATA_DIR / "last_report.txt"
 SCAN_STREAM_FILE = DATA_DIR / "scan_stream.ndjson"
+SCHEDULER_FILE = DATA_DIR / "scheduler.json"
+SCHEDULER_BUCKET_FILE = DATA_DIR / "scheduler_bucket.json"
+SCHEDULER_LOGS_FILE = DATA_DIR / "scheduler_logs.json"
+SCHEDULER_REPORT_FILE = DATA_DIR / "scheduler_last_report.txt"
+IST_OFFSET_SECONDS = 5 * 3600 + 1800
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "8490710654:AAFWsCQKt-VH19FH9DPcMzwQGMEd6jBX9xE").strip()
 OWNER_ID = int(os.environ["OWNER_ID"]) if os.environ.get("OWNER_ID", "").strip().isdigit() else 0
@@ -258,6 +263,64 @@ def detect_timestamp(node: dict, inherited: Optional[str]) -> Optional[str]:
     return inherited
 
 
+def parse_search_terms(term: str) -> list[str]:
+    """Split single- or multi-line search text into unique non-empty terms."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for line in str(term or "").splitlines():
+        t = line.strip()
+        if t and t.lower() not in seen:
+            seen.add(t.lower())
+            out.append(t)
+    return out
+
+
+_AMOUNT_CURRENCY_RE = re.compile(
+    r"(?:rs\.?|inr|₹)\s*([\d,]+(?:\.\d{1,2})?)",
+    re.IGNORECASE,
+)
+_AMOUNT_WORD_RE = re.compile(
+    r"(?:refund|amount|amt)\s*(?:of|is|:|=)?\s*(?:rs\.?|inr|₹)?\s*([\d,]+(?:\.\d{1,2})?)",
+    re.IGNORECASE,
+)
+
+
+def _extract_amounts_from_text(text: str) -> list[str]:
+    """Extract currency/refund amounts like 'Rs.1767.00' -> ['1767.00'] preserving order."""
+    if not text:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for regex in (_AMOUNT_CURRENCY_RE, _AMOUNT_WORD_RE):
+        for m in regex.finditer(text):
+            amt = m.group(1).replace(",", "").strip(".")
+            if amt and any(ch.isdigit() for ch in amt) and amt not in seen:
+                seen.add(amt)
+                found.append(amt)
+    return found
+
+
+def _extract_amounts_from_match(m: dict) -> list[str]:
+    """Extract refund/currency amounts from a full match dict (value, preview, or record)."""
+    parts: list[str] = []
+    val = m.get("value")
+    if isinstance(val, str):
+        parts.append(val)
+    elif val is not None:
+        parts.append(json.dumps(val, ensure_ascii=False))
+    prev = m.get("preview")
+    if isinstance(prev, str) and prev not in parts:
+        parts.append(prev)
+    rec = m.get("record")
+    if isinstance(rec, dict):
+        for k, v in rec.items():
+            if isinstance(v, str):
+                parts.append(v)
+            elif isinstance(v, (int, float)) and any(w in str(k).lower() for w in ("amount", "amt", "refund", "price", "total", "rs")):
+                parts.append(f"Rs.{v}")
+    return _extract_amounts_from_text(" ".join(parts))
+
+
 # findMatches() in scan.ts — recursive, same order, same fields
 def find_matches(value: Any, term: str, days: int,
                  custom_start: Optional[float] = None,
@@ -265,7 +328,9 @@ def find_matches(value: Any, term: str, days: int,
                  path_prefix: str = "",
                  initial_ts: Optional[str] = None) -> list[dict]:
     matches: list[dict] = []
-    needle = term.strip().lower()
+    terms = parse_search_terms(term)
+    needles = [t.lower() for t in terms]
+    single_needle = needles[0] if len(needles) == 1 else ""
     if custom_start is not None and custom_end is not None:
         win_start, win_end = float(custom_start), float(custom_end)
     elif days == 0:
@@ -280,8 +345,8 @@ def find_matches(value: Any, term: str, days: int,
     in_win_count = 0
     old_count = 0
     MAX_RECENT_MATCHES = 250
-    len_needle = len(needle)
-    needle_in_primitive = bool(needle) and _PRIMITIVE_CHARS.issuperset(needle)
+    min_len_needle = min((len(n) for n in needles), default=0)
+    needle_in_primitive = bool(needles) and any(_PRIMITIVE_CHARS.issuperset(n) for n in needles)
     ts_epoch_cache: dict[str, float] = {}
 
     def add_match(path: str, match_value: Any, timestamp: Optional[str], record_path: str, record: Any):
@@ -316,17 +381,22 @@ def find_matches(value: Any, term: str, days: int,
             "record": record,
         })
 
+    def _text_matches(low: str) -> bool:
+        if single_needle:
+            return single_needle in low
+        return any(n in low for n in needles)
+
     def visit(node: Any, path: str, inherited_ts: Optional[str], record_path: str, record: Any):
         if in_win_count >= MAX_RECENT_MATCHES or node is None:
             return
         if isinstance(node, str):
-            if not node or (node.isascii() and len(node) < len_needle):
+            if not node or (node.isascii() and len(node) < min_len_needle):
                 return
-            if needle in node.lower():
+            if _text_matches(node.lower()):
                 add_match(path, node, inherited_ts, record_path, record)
             return
         if isinstance(node, (int, float, bool)):
-            if needle_in_primitive and needle in str(node).lower():
+            if needle_in_primitive and _text_matches(str(node).lower()):
                 add_match(path, node, inherited_ts, record_path, record)
             return
         if isinstance(node, list):
@@ -347,11 +417,11 @@ def find_matches(value: Any, term: str, days: int,
                 child_record, child_record_path = child, child_path
             else:
                 child_record, child_record_path = obj, path
-            if (not key_str.isascii() or len(key_str) >= len_needle) and needle in key_str.lower():
+            if (not key_str.isascii() or len(key_str) >= min_len_needle) and _text_matches(key_str.lower()):
                 add_match(child_path, child, key_ts, child_record_path, child_record)
             visit(child, child_path, key_ts, child_record_path, child_record)
 
-    if needle:
+    if needles:
         visit(value, path_prefix, initial_ts, path_prefix, value)
     return matches
 
@@ -425,6 +495,147 @@ def save_settings(s: dict) -> None:
     SETTINGS_FILE.write_text(json.dumps(s, indent=2), encoding="utf-8")
 
 
+# ------------------------------------------------------------ scheduler ---
+def ist_now_str(ts: Optional[float] = None) -> str:
+    t = time.time() if ts is None else float(ts)
+    return time.strftime("%d %b %Y, %I:%M:%S %p IST", time.gmtime(t + IST_OFFSET_SECONDS))
+
+
+def ist_short_str(ts: Optional[float] = None) -> str:
+    t = time.time() if ts is None else float(ts)
+    return time.strftime("%d %b %I:%M %p IST", time.gmtime(t + IST_OFFSET_SECONDS))
+
+
+def parse_ist_active_hours(text: str) -> Optional[str]:
+    raw = text.strip().upper()
+    if raw in ("24/7", "24X7", "ALL", "ALWAYS"):
+        return "24/7"
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})\s*[-toTO]+\s*(\d{1,2}):(\d{2})", text.strip())
+    if not m:
+        return None
+    h1, m1, h2, m2 = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+    if not (0 <= h1 <= 23 and 0 <= m1 <= 59 and 0 <= h2 <= 23 and 0 <= m2 <= 59):
+        return None
+    return f"{h1:02d}:{m1:02d}-{h2:02d}:{m2:02d}"
+
+
+def is_within_ist_window(active_hours: str, now_ts: Optional[float] = None) -> bool:
+    ah = (active_hours or "24/7").strip()
+    if ah == "24/7":
+        return True
+    m = re.fullmatch(r"(\d{2}):(\d{2})-(\d{2}):(\d{2})", ah)
+    if not m:
+        return True
+    start_m = int(m.group(1)) * 60 + int(m.group(2))
+    end_m = int(m.group(3)) * 60 + int(m.group(4))
+    t = time.time() if now_ts is None else float(now_ts)
+    tm = time.gmtime(t + IST_OFFSET_SECONDS)
+    cur_m = tm.tm_hour * 60 + tm.tm_min
+    if start_m <= end_m:
+        return start_m <= cur_m <= end_m
+    return cur_m >= start_m or cur_m <= end_m
+
+
+def parse_interval_input(text: str) -> Optional[int]:
+    raw = text.strip().lower()
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours)?", raw)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = m.group(2) or "m"
+    mins = int(round(val * 60)) if unit.startswith("h") else int(round(val))
+    return max(5, min(1440, mins))
+
+
+def format_interval_label(minutes: int) -> str:
+    if minutes < 60:
+        return f"Every {minutes}m"
+    if minutes % 60 == 0:
+        h = minutes // 60
+        return f"Every {h}h"
+    return f"Every {minutes // 60}h {minutes % 60}m"
+
+
+def load_scheduler_config() -> dict:
+    cfg = {
+        "enabled": False,
+        "chatId": None,
+        "search": DEFAULT_SEARCH,
+        "days": DEFAULT_DAYS,
+        "recencyMode": "days",
+        "customStart": None,
+        "customEnd": None,
+        "customLabel": "",
+        "workers": DEFAULT_WORKERS,
+        "timeoutSeconds": DEFAULT_TIMEOUT_SECONDS,
+        "intervalMinutes": 30,
+        "activeHours": "24/7",
+        "nextRunTs": None,
+        "lastRunTs": None,
+    }
+    try:
+        data = json.loads(SCHEDULER_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            cfg.update(data)
+    except Exception:
+        pass
+    cfg["enabled"] = bool(cfg.get("enabled", False))
+    cfg["workers"] = int(clamp_number(cfg.get("workers"), DEFAULT_WORKERS, 1, MAX_WORKERS))
+    cfg["timeoutSeconds"] = int(clamp_number(cfg.get("timeoutSeconds"), DEFAULT_TIMEOUT_SECONDS, 20, MAX_TIMEOUT_SECONDS))
+    cfg["days"] = int(clamp_number(cfg.get("days"), DEFAULT_DAYS, 0, 30))
+    cfg["intervalMinutes"] = int(clamp_number(cfg.get("intervalMinutes"), 30, 5, 1440))
+    if cfg.get("recencyMode") not in ("days", "custom"):
+        cfg["recencyMode"] = "days"
+    if not cfg.get("activeHours"):
+        cfg["activeHours"] = "24/7"
+    return cfg
+
+
+def save_scheduler_config(cfg: dict) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    SCHEDULER_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+
+def load_scheduler_bucket() -> dict[str, dict]:
+    try:
+        data = json.loads(SCHEDULER_BUCKET_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def save_scheduler_bucket(bucket: dict[str, dict]) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    SCHEDULER_BUCKET_FILE.write_text(json.dumps(bucket, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def clear_scheduler_bucket() -> int:
+    bucket = load_scheduler_bucket()
+    n = len(bucket)
+    save_scheduler_bucket({})
+    return n
+
+
+def load_scheduler_logs() -> list[dict]:
+    try:
+        data = json.loads(SCHEDULER_LOGS_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return data[-5:]
+    except Exception:
+        pass
+    return []
+
+
+def append_scheduler_log(entry: dict) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    logs = load_scheduler_logs()
+    logs.append(entry)
+    logs = logs[-5:]
+    SCHEDULER_LOGS_FILE.write_text(json.dumps(logs, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 # ------------------------------------------------------------- targets ---
 def load_targets() -> list[str]:
     # 1) targets.txt (same format as the old textarea: one URL per line,
@@ -468,7 +679,8 @@ class _StreamJsonScanner:
                  custom_start: Optional[float] = None,
                  custom_end: Optional[float] = None):
         self.search = search
-        self.needle = search.strip().lower()
+        self.needles = [t.lower() for t in parse_search_terms(search)]
+        self.needle = self.needles[0] if self.needles else ""
         self.days = days
         self.custom_start = custom_start
         self.custom_end = custom_end
@@ -522,9 +734,11 @@ class _StreamJsonScanner:
         self.buf.clear()
         self.buf_len = 0
         # Fast pre-check: skip expensive json.loads() if search term isn't in this sub-object
-        if self.needle not in raw.lower():
-            del raw
+        low_raw = raw.lower()
+        if not any(n in low_raw for n in self.needles):
+            del raw, low_raw
             return
+        del low_raw
         try:
             obj = json.loads(raw)
         except Exception:
@@ -543,7 +757,7 @@ class _StreamJsonScanner:
 
     def feed(self, text: str) -> bool:
         """Process a decoded text chunk. Returns False if recent match cap reached."""
-        if self._in_win_full() or not self.needle:
+        if self._in_win_full() or not self.needles:
             return False
         pos = 0
         n = len(text)
@@ -603,7 +817,9 @@ class _StreamJsonScanner:
                             except Exception:
                                 val_str = raw_val
                             cur_key = self.stack[-1].get("key")
-                            if self.needle in str(val_str).lower() or (cur_key is not None and self.needle in str(cur_key).lower()):
+                            low_val = str(val_str).lower()
+                            low_key = str(cur_key).lower() if cur_key is not None else ""
+                            if any(n in low_val for n in self.needles) or (cur_key is not None and any(n in low_key for n in self.needles)):
                                 full_path, anc_ts = self._current_prefix_and_ts()
                                 parent_path = full_path.rsplit("/", 1)[0] if "/" in full_path else ""
                                 found = find_matches(
@@ -908,6 +1124,7 @@ def _slim_matches(matches: list[dict]) -> list[dict]:
             "timestamp": m.get("timestamp"),
             "inWindow": bool(m.get("inWindow")),
             "recordPath": m.get("recordPath", "/"),
+            "amounts": _extract_amounts_from_match(m),
         }
         for m in matches
     ]
@@ -1295,13 +1512,14 @@ STATUS_EMOJI = {
 
 MAIN_MENU = InlineKeyboardMarkup([
     [InlineKeyboardButton("🔍 Scan", callback_data="menu:scan"),
-     InlineKeyboardButton("➕ Add DB", callback_data="menu:add")],
-    [InlineKeyboardButton("📋 My DBs", callback_data="menu:list"),
-     InlineKeyboardButton("⚙️ Settings", callback_data="menu:settings")],
-    [InlineKeyboardButton("📄 TXT Report", callback_data="menu:report"),
-     InlineKeyboardButton("📤 Export JSON", callback_data="menu:export")],
-    [InlineKeyboardButton("🛑 Stop scan", callback_data="menu:stop"),
-     InlineKeyboardButton("❓ Help", callback_data="menu:help")],
+     InlineKeyboardButton("⏰ Scheduler", callback_data="sched:menu")],
+    [InlineKeyboardButton("➕ Add DB", callback_data="menu:add"),
+     InlineKeyboardButton("📋 My DBs", callback_data="menu:list")],
+    [InlineKeyboardButton("⚙️ Settings", callback_data="menu:settings"),
+     InlineKeyboardButton("📄 TXT Report", callback_data="menu:report")],
+    [InlineKeyboardButton("📤 Export JSON", callback_data="menu:export"),
+     InlineKeyboardButton("🛑 Stop scan", callback_data="menu:stop")],
+    [InlineKeyboardButton("❓ Help", callback_data="menu:help")],
 ])
 FILTER_MENU = InlineKeyboardMarkup([
     [InlineKeyboardButton("🕒 Last N days", callback_data="filter:recent"),
@@ -1495,6 +1713,143 @@ def timeout_menu_markup() -> InlineKeyboardMarkup:
     ])
 
 
+def scheduler_text() -> str:
+    cfg = load_scheduler_config()
+    bucket = load_scheduler_bucket()
+    terms = parse_search_terms(cfg.get("search", ""))
+    status_str = "🟢 <b>RUNNING</b>" if cfg.get("enabled") else "🔴 <b>STOPPED</b>"
+    next_str = ist_short_str(cfg["nextRunTs"]) if cfg.get("enabled") and cfg.get("nextRunTs") else "—"
+    last_str = ist_short_str(cfg["lastRunTs"]) if cfg.get("lastRunTs") else "Never"
+    terms_preview = "\n".join(f"  • <code>{esc(t)}</code>" for t in terms[:6])
+    if len(terms) > 6:
+        terms_preview += f"\n  <i>…and {len(terms) - 6} more</i>"
+    if not terms_preview:
+        terms_preview = "  <i>(none set)</i>"
+    return (
+        f"⏰ <b>Auto-Scan Scheduler (IST)</b>\n"
+        f"Status: {status_str}\n"
+        f"🇮🇳 Now: <b>{esc(ist_short_str())}</b>\n"
+        f"⏭ Next run: <b>{esc(next_str)}</b>\n"
+        f"🕘 Last run: <b>{esc(last_str)}</b>\n\n"
+        f"🔎 <b>Matching Words ({len(terms)}):</b>\n{terms_preview}\n\n"
+        f"🕒 Window: <b>{esc(recency_label(cfg))}</b>\n"
+        f"⏱ Interval: <b>{esc(format_interval_label(cfg['intervalMinutes']))}</b> · "
+        f"Active: <b>{esc(cfg['activeHours'])} IST</b>\n"
+        f"👷 Workers: <b>{cfg['workers']}</b> · Max read: <b>{cfg['timeoutSeconds']}s</b>\n"
+        f"🪣 Dedup Bucket: <b>{len(bucket)}</b> device(s) saved"
+    )
+
+
+def scheduler_menu_markup() -> InlineKeyboardMarkup:
+    cfg = load_scheduler_config()
+    bucket_n = len(load_scheduler_bucket())
+    toggle_btn = (
+        InlineKeyboardButton("⏹ Stop Job", callback_data="sched:stop_job")
+        if cfg.get("enabled")
+        else InlineKeyboardButton("▶️ Start Job", callback_data="sched:start_job")
+    )
+    return InlineKeyboardMarkup([
+        [toggle_btn, InlineKeyboardButton("⚡ Run Now", callback_data="sched:run_now")],
+        [InlineKeyboardButton("🔎 Matching Words", callback_data="sched:search"),
+         InlineKeyboardButton("🕒 Recency Window", callback_data="sched:days_menu")],
+        [InlineKeyboardButton(f"⏱ {format_interval_label(cfg['intervalMinutes'])}", callback_data="sched:interval_menu"),
+         InlineKeyboardButton(f"🇮🇳 {cfg['activeHours']}", callback_data="sched:hours_menu")],
+        [InlineKeyboardButton(f"👷 Workers: {cfg['workers']}", callback_data="sched:workers_menu"),
+         InlineKeyboardButton(f"⏱ Timeout: {cfg['timeoutSeconds']}s", callback_data="sched:timeout_menu")],
+        [InlineKeyboardButton("📜 Run Logs (Last 5)", callback_data="sched:logs"),
+         InlineKeyboardButton(f"🗑 Clear Bucket ({bucket_n})", callback_data="sched:clear_bucket")],
+        [InlineKeyboardButton("🏠 Main Menu", callback_data="menu:home")],
+    ])
+
+
+def sched_recency_menu_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📅 Today (Current date)", callback_data="sched:days:0"),
+         InlineKeyboardButton("Last 1 day", callback_data="sched:days:1")],
+        [InlineKeyboardButton("Last 2 days", callback_data="sched:days:2"),
+         InlineKeyboardButton("Last 3 days", callback_data="sched:days:3")],
+        [InlineKeyboardButton("Last 7 days", callback_data="sched:days:7"),
+         InlineKeyboardButton("Last 14 days", callback_data="sched:days:14")],
+        [InlineKeyboardButton("Last 30 days", callback_data="sched:days:30"),
+         InlineKeyboardButton("⏱ Custom Date & Time", callback_data="sched:custom_range")],
+        [InlineKeyboardButton("⬅️ Back to Scheduler", callback_data="sched:menu")],
+    ])
+
+
+def sched_workers_menu_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("12", callback_data="sched:workers:12"),
+         InlineKeyboardButton("24", callback_data="sched:workers:24"),
+         InlineKeyboardButton("48 (4x Fast)", callback_data="sched:workers:48")],
+        [InlineKeyboardButton("64", callback_data="sched:workers:64"),
+         InlineKeyboardButton("80", callback_data="sched:workers:80"),
+         InlineKeyboardButton("100 (Max)", callback_data="sched:workers:100")],
+        [InlineKeyboardButton("⬅️ Back to Scheduler", callback_data="sched:menu")],
+    ])
+
+
+def sched_timeout_menu_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("30s", callback_data="sched:timeout:30"),
+         InlineKeyboardButton("45s", callback_data="sched:timeout:45"),
+         InlineKeyboardButton("75s (Default)", callback_data="sched:timeout:75")],
+        [InlineKeyboardButton("120s", callback_data="sched:timeout:120"),
+         InlineKeyboardButton("180s (Max)", callback_data="sched:timeout:180")],
+        [InlineKeyboardButton("⬅️ Back to Scheduler", callback_data="sched:menu")],
+    ])
+
+
+def sched_interval_menu_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("15 mins", callback_data="sched:interval:15"),
+         InlineKeyboardButton("30 mins", callback_data="sched:interval:30"),
+         InlineKeyboardButton("1 hour", callback_data="sched:interval:60")],
+        [InlineKeyboardButton("2 hours", callback_data="sched:interval:120"),
+         InlineKeyboardButton("4 hours", callback_data="sched:interval:240"),
+         InlineKeyboardButton("6 hours", callback_data="sched:interval:360")],
+        [InlineKeyboardButton("12 hours", callback_data="sched:interval:720"),
+         InlineKeyboardButton("24 hours", callback_data="sched:interval:1440"),
+         InlineKeyboardButton("✏️ Custom", callback_data="sched:custom_interval")],
+        [InlineKeyboardButton("⬅️ Back to Scheduler", callback_data="sched:menu")],
+    ])
+
+
+def sched_hours_menu_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("24/7 (Always)", callback_data="sched:hours:24/7")],
+        [InlineKeyboardButton("08:00-23:00 IST", callback_data="sched:hours:08:00-23:00"),
+         InlineKeyboardButton("09:00-22:00 IST", callback_data="sched:hours:09:00-22:00")],
+        [InlineKeyboardButton("✏️ Custom IST Hours", callback_data="sched:custom_hours")],
+        [InlineKeyboardButton("⬅️ Back to Scheduler", callback_data="sched:menu")],
+    ])
+
+
+def scheduler_logs_text_and_markup() -> tuple[str, InlineKeyboardMarkup]:
+    logs = load_scheduler_logs()
+    if not logs:
+        return (
+            "📜 <b>Scheduler Run Logs (Last 5)</b>\n\n<i>No scheduled runs recorded yet.</i>",
+            InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Scheduler", callback_data="sched:menu")]]),
+        )
+    lines = ["📜 <b>Scheduler Run Logs (Last 5)</b>\n"]
+    btn_row: list[InlineKeyboardButton] = []
+    for i, entry in enumerate(reversed(logs), start=1):
+        idx_real = len(logs) - i
+        st = entry.get("status", "?")
+        icon = "✅" if st == "completed" else ("🛑" if st == "stopped" else "⚠️")
+        lines.append(
+            f"<b>#{i}</b> {icon} {esc(entry.get('startedAt', '?'))} ({entry.get('elapsedSec', 0)}s)\n"
+            f"   🆕 New: <b>{entry.get('newHitsCount', 0)}</b> · "
+            f"🪣 Skipped: <b>{entry.get('skippedBucketCount', 0)}</b> · "
+            f"🗄 {entry.get('scannedTargets', 0)}/{entry.get('totalTargets', 0)}"
+        )
+        btn_row.append(InlineKeyboardButton(f"📊 Data #{i}", callback_data=f"sched:logdata:{idx_real}"))
+    rows = [btn_row[j:j + 3] for j in range(0, len(btn_row), 3)]
+    rows.append([InlineKeyboardButton("🔄 Refresh", callback_data="sched:logs"),
+                 InlineKeyboardButton("⬅️ Back to Scheduler", callback_data="sched:menu")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
 def settings_text() -> str:
     s = load_settings()
     ram = get_ram_mb()
@@ -1551,6 +1906,18 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Statuses: ✅ Found · 🟢 Clear · 🔒 Denied (401/403) · 🐢 Slow (not dead) · ❌ Dead (404/network) · ⚠️ Error",
         reply_markup=MAIN_MENU,
     )
+
+
+async def cmd_scheduler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        await safe_reply(update, "🔒 Sorry, this bot is owner-only.")
+        return
+    if update.effective_chat:
+        cfg = load_scheduler_config()
+        if cfg.get("chatId") != update.effective_chat.id:
+            cfg["chatId"] = update.effective_chat.id
+            save_scheduler_config(cfg)
+    await reply_or_edit(update, scheduler_text(), reply_markup=scheduler_menu_markup())
 
 
 async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1753,6 +2120,28 @@ def _extract_inwindow_device_counts(matches: list[dict]) -> list[tuple[str, int]
         dev = _extract_device_id(m.get("recordPath", ""), m.get("path", ""))
         counts[dev] = counts.get(dev, 0) + 1
     return list(counts.items())
+
+
+def _extract_inwindow_device_hits(matches: list[dict]) -> list[tuple[str, int, list[str]]]:
+    """Return [(device_id, hit_count, unique_amounts)] in order for matches within the active recency filter."""
+    counts: dict[str, int] = {}
+    dev_amounts: dict[str, list[str]] = {}
+    dev_amt_seen: dict[str, set[str]] = {}
+    for m in matches:
+        if not m.get("inWindow"):
+            continue
+        dev = _extract_device_id(m.get("recordPath", ""), m.get("path", ""))
+        counts[dev] = counts.get(dev, 0) + 1
+        amts = m.get("amounts")
+        if not amts:
+            amts = _extract_amounts_from_match(m)
+        bucket = dev_amounts.setdefault(dev, [])
+        seen = dev_amt_seen.setdefault(dev, set())
+        for a in amts:
+            if a not in seen:
+                seen.add(a)
+                bucket.append(a)
+    return [(dev, cnt, dev_amounts.get(dev, [])) for dev, cnt in counts.items()]
 
 
 def format_copy_paste_hits(results: list[ScanResult], unique_hits: Optional[list[dict]] = None) -> list[str]:
@@ -2065,6 +2454,243 @@ async def start_scan_detached(update: Update, context: ContextTypes.DEFAULT_TYPE
     context.application.create_task(start_scan(update, context, needle), update=update)
 
 
+async def _send_bot_msg(app: Application, chat_id: Optional[int], text: str, reply_markup=None):
+    if not chat_id:
+        return None
+    for attempt in range(4):
+        try:
+            return await app.bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=reply_markup,
+            )
+        except RetryAfter as exc:
+            await asyncio.sleep(float(exc.retry_after) + 0.5)
+        except (TimedOut, NetworkError):
+            if attempt == 3:
+                return None
+            await asyncio.sleep(1.5)
+        except Exception as exc:
+            log.debug("Scheduler send_message error: %s", exc)
+            return None
+    return None
+
+
+async def run_scheduled_scan_once(app: Application, trigger: str = "auto") -> None:
+    """Execute one full scheduled scan using scheduler config, bucket dedup, and 1-by-1 hit alerts."""
+    cfg = load_scheduler_config()
+    chat_id = cfg.get("chatId") or (OWNER_ID if OWNER_ID else None)
+    targets = load_targets()
+    terms = parse_search_terms(cfg.get("search", ""))
+
+    if not targets or not terms:
+        append_scheduler_log({
+            "runId": int(time.time()),
+            "startedAt": ist_now_str(),
+            "finishedAt": ist_now_str(),
+            "elapsedSec": 0.0,
+            "status": "skipped",
+            "reason": "No targets" if not targets else "No matching words",
+            "terms": terms,
+            "windowLabel": recency_label(cfg),
+            "totalTargets": len(targets),
+            "scannedTargets": 0,
+            "newHitsCount": 0,
+            "skippedBucketCount": 0,
+            "hits": [],
+        })
+        if trigger == "manual_now":
+            await _send_bot_msg(app, chat_id, "⚠️ Scheduler run skipped: add databases and matching words first.")
+        return
+
+    scan_lock = app.bot_data.setdefault("scan_lock", asyncio.Lock())
+    async with scan_lock:
+        if app.bot_data.get("scan_running"):
+            if trigger == "manual_now":
+                await _send_bot_msg(app, chat_id, "⏳ Another scan is already running. Wait or tap 🛑 Stop first.")
+            return
+        stop = asyncio.Event()
+        force_stop = asyncio.Event()
+        app.bot_data["scan_running"] = True
+        app.bot_data["scan_stop"] = stop
+        app.bot_data["scan_force_stop"] = force_stop
+        app.bot_data["scheduler_scanning"] = True
+
+    started_ts = time.time()
+    started_mono = time.monotonic()
+    days = cfg["days"]
+    workers = cfg["workers"]
+    timeout_seconds = cfg["timeoutSeconds"]
+    custom_start = cfg.get("customStart") if cfg.get("recencyMode") == "custom" else None
+    custom_end = cfg.get("customEnd") if cfg.get("recencyMode") == "custom" else None
+    win_label = recency_label(cfg)
+    terms_label = ", ".join(terms)
+
+    bucket = load_scheduler_bucket()
+    seen_this_run: set[str] = set()
+    run_new_hits: list[dict] = []
+    skipped_bucket_count = 0
+    hit_queue: asyncio.Queue = asyncio.Queue()
+
+    async def sched_hit_sender():
+        while True:
+            item = await hit_queue.get()
+            if item is None:
+                hit_queue.task_done()
+                break
+            url, dev, amts, _cnt = item
+            try:
+                amt_line = f"\namount (<code>{esc(', '.join(amts))}</code>)" if amts else ""
+                msg_text = f"<code>{esc(url)}</code>\n<code>{esc(dev)}</code>{amt_line}"
+                await _send_bot_msg(app, chat_id, msg_text)
+                await asyncio.sleep(0.35)
+            except Exception as exc:
+                log.debug("Scheduler hit send error: %s", exc)
+            finally:
+                hit_queue.task_done()
+
+    hit_sender_task = asyncio.create_task(sched_hit_sender())
+
+    try:
+        await _send_bot_msg(
+            app, chat_id,
+            f"⏰ <b>Scheduler Scan Started</b> ({esc(ist_short_str(started_ts))})\n"
+            f"🗄 Targets: <b>{len(targets)}</b> · 👷 Workers: <b>{workers}</b>\n"
+            f"🔎 Words: <code>{esc(terms_label)}</code>\n"
+            f"🕒 Window: <b>{esc(win_label)}</b> · Bucket: <b>{len(bucket)}</b> saved",
+        )
+
+        async def progress_cb(result=None, done=None, total=None, heartbeat=None):
+            nonlocal skipped_bucket_count
+            if done is None or result is None or result.status != "found":
+                return
+            for dev, cnt, amts in _extract_inwindow_device_hits(result.matches):
+                bkey = f"{result.url}||{dev}"
+                if bkey in seen_this_run:
+                    continue
+                seen_this_run.add(bkey)
+                if bkey in bucket:
+                    skipped_bucket_count += 1
+                    continue
+                now_str = ist_now_str()
+                bucket[bkey] = {
+                    "url": result.url,
+                    "deviceId": dev,
+                    "amounts": amts,
+                    "firstSeen": now_str,
+                    "lastSeen": now_str,
+                }
+                run_new_hits.append({
+                    "url": result.url,
+                    "deviceId": dev,
+                    "amounts": amts,
+                    "count": cnt,
+                    "timeIst": now_str,
+                })
+                hit_queue.put_nowait((result.url, dev, amts, cnt))
+
+        results = await run_scan(
+            targets, cfg["search"], days, workers, timeout_seconds,
+            progress_cb, stop, force_stop,
+            custom_start=custom_start, custom_end=custom_end,
+        )
+    finally:
+        await hit_queue.put(None)
+        await asyncio.gather(hit_sender_task, return_exceptions=True)
+        app.bot_data["scan_running"] = False
+        app.bot_data["scheduler_scanning"] = False
+        app.bot_data.pop("scan_stop", None)
+        app.bot_data.pop("scan_force_stop", None)
+
+    finished_ts = time.time()
+    elapsed = time.monotonic() - started_mono
+    was_stopped = stop.is_set()
+
+    save_scheduler_bucket(bucket)
+    cfg = load_scheduler_config()
+    cfg["lastRunTs"] = finished_ts
+    if cfg.get("enabled"):
+        cfg["nextRunTs"] = finished_ts + cfg["intervalMinutes"] * 60
+    save_scheduler_config(cfg)
+
+    status_counts = {"found": 0, "empty": 0, "protected": 0, "slow": 0, "dead": 0, "error": 0, "stopped": 0}
+    for r in results:
+        status_counts[r.status] = status_counts.get(r.status, 0) + 1
+
+    append_scheduler_log({
+        "runId": int(started_ts),
+        "startedAt": ist_now_str(started_ts),
+        "finishedAt": ist_now_str(finished_ts),
+        "elapsedSec": round(elapsed, 1),
+        "status": "stopped" if was_stopped else "completed",
+        "terms": terms,
+        "windowLabel": win_label,
+        "totalTargets": len(targets),
+        "scannedTargets": len(results),
+        "newHitsCount": len(run_new_hits),
+        "skippedBucketCount": skipped_bucket_count,
+        "counts": status_counts,
+        "hits": run_new_hits,
+    })
+
+    next_line = f"\n⏭ Next run: <b>{esc(ist_short_str(cfg['nextRunTs']))}</b>" if cfg.get("enabled") and cfg.get("nextRunTs") else ""
+    await _send_bot_msg(
+        app, chat_id,
+        f"{'🛑' if was_stopped else '✅'} <b>Scheduler Run {'Stopped' if was_stopped else 'Completed'}</b> ({elapsed:.1f}s)\n"
+        f"🕒 {esc(ist_short_str(finished_ts))}\n"
+        f"🆕 New hits sent: <b>{len(run_new_hits)}</b> · 🪣 Bucket skipped: <b>{skipped_bucket_count}</b>\n"
+        f"✅ {status_counts['found']} · 🟢 {status_counts['empty']} · 🔒 {status_counts['protected']} · "
+        f"🐢 {status_counts['slow']} · ❌ {status_counts['dead']} · ⚠️ {status_counts['error']}"
+        f"{next_line}",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("⏰ Scheduler", callback_data="sched:menu"),
+            InlineKeyboardButton("📜 Run Logs", callback_data="sched:logs"),
+        ]]),
+    )
+    gc.collect()
+
+
+async def scheduler_loop(app: Application):
+    """24/7 background loop triggering scheduled scans on the configured IST interval."""
+    log.info("Scheduler background loop started.")
+    try:
+        while True:
+            cfg = load_scheduler_config()
+            if not cfg.get("enabled"):
+                break
+            now_ts = time.time()
+            next_ts = cfg.get("nextRunTs")
+            if not next_ts:
+                next_ts = now_ts + cfg["intervalMinutes"] * 60
+                cfg["nextRunTs"] = next_ts
+                save_scheduler_config(cfg)
+            if now_ts >= float(next_ts):
+                if is_within_ist_window(cfg.get("activeHours", "24/7"), now_ts):
+                    await run_scheduled_scan_once(app, trigger="auto")
+                else:
+                    cfg["nextRunTs"] = now_ts + min(cfg["intervalMinutes"], 15) * 60
+                    save_scheduler_config(cfg)
+            await asyncio.sleep(5)
+    except asyncio.CancelledError:
+        log.info("Scheduler background loop stopped.")
+        raise
+
+
+def ensure_scheduler_task(app: Application) -> None:
+    task = app.bot_data.get("scheduler_task")
+    if task is None or task.done():
+        app.bot_data["scheduler_task"] = app.create_task(scheduler_loop(app))
+
+
+def stop_scheduler_task(app: Application) -> None:
+    task = app.bot_data.get("scheduler_task")
+    if task is not None and not task.done():
+        task.cancel()
+    app.bot_data.pop("scheduler_task", None)
+
+
 async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         await safe_reply(update, "🔒 Sorry, this bot is owner-only.")
@@ -2146,6 +2772,58 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         s["customLabel"] = label
         save_settings(s)
         await safe_reply(update, f"✅ Custom range set to <b>{esc(label)}</b>\n\n{settings_text()}", reply_markup=settings_menu_markup())
+    elif awaiting == "sched_search":
+        terms = parse_search_terms(text)
+        if not terms:
+            context.user_data["awaiting"] = "sched_search"
+            await safe_reply(update, "⚠️ Send at least one matching word (single or multiple lines). Send /cancel to abort.")
+            return
+        cfg = load_scheduler_config()
+        cfg["search"] = "\n".join(terms)
+        save_scheduler_config(cfg)
+        await safe_reply(update, f"✅ Scheduler matching words updated ({len(terms)}).\n\n{scheduler_text()}", reply_markup=scheduler_menu_markup())
+    elif awaiting == "sched_custom_range":
+        parsed = parse_custom_range(text)
+        if not parsed:
+            context.user_data["awaiting"] = "sched_custom_range"
+            await safe_reply(
+                update,
+                "⚠️ Invalid range format.\nSend UTC dates like:\n"
+                "<code>2026-11-20 to 2026-11-26</code>\n"
+                "or with time:\n"
+                "<code>2026-11-20 00:00 to 2026-11-26 23:59</code>\n\nSend /cancel to abort.",
+            )
+            return
+        start_ts, end_ts, label = parsed
+        cfg = load_scheduler_config()
+        cfg["recencyMode"] = "custom"
+        cfg["customStart"] = start_ts
+        cfg["customEnd"] = end_ts
+        cfg["customLabel"] = label
+        save_scheduler_config(cfg)
+        await safe_reply(update, f"✅ Scheduler range set to <b>{esc(label)}</b>\n\n{scheduler_text()}", reply_markup=scheduler_menu_markup())
+    elif awaiting == "sched_custom_interval":
+        mins = parse_interval_input(text)
+        if mins is None:
+            context.user_data["awaiting"] = "sched_custom_interval"
+            await safe_reply(update, "⚠️ Invalid interval. Send e.g. <code>30m</code>, <code>45m</code>, <code>1h</code>, <code>2h</code> (5m to 24h). Send /cancel to abort.")
+            return
+        cfg = load_scheduler_config()
+        cfg["intervalMinutes"] = mins
+        if cfg.get("enabled"):
+            cfg["nextRunTs"] = time.time() + mins * 60
+        save_scheduler_config(cfg)
+        await safe_reply(update, f"✅ Scheduler interval set to <b>{esc(format_interval_label(mins))}</b>\n\n{scheduler_text()}", reply_markup=scheduler_menu_markup())
+    elif awaiting == "sched_custom_hours":
+        ah = parse_ist_active_hours(text)
+        if not ah:
+            context.user_data["awaiting"] = "sched_custom_hours"
+            await safe_reply(update, "⚠️ Invalid IST hours. Send <code>24/7</code> or <code>09:00-23:00</code>. Send /cancel to abort.")
+            return
+        cfg = load_scheduler_config()
+        cfg["activeHours"] = ah
+        save_scheduler_config(cfg)
+        await safe_reply(update, f"✅ Scheduler active hours set to <b>{esc(ah)} IST</b>\n\n{scheduler_text()}", reply_markup=scheduler_menu_markup())
     else:
         await safe_reply(update, "Tap 🔍 <b>Scan</b> or use <code>/scan &lt;term&gt;</code>. /help for all commands.", reply_markup=MAIN_MENU)
 
@@ -2259,6 +2937,164 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await safe_edit_message(query, settings_text(), reply_markup=settings_menu_markup())
         else:
             await safe_answer_query(query)
+    elif kind == "sched":
+        context.user_data.pop("awaiting", None)
+        if update.effective_chat:
+            cfg_c = load_scheduler_config()
+            if cfg_c.get("chatId") != update.effective_chat.id:
+                cfg_c["chatId"] = update.effective_chat.id
+                save_scheduler_config(cfg_c)
+        if action == "menu":
+            await safe_answer_query(query)
+            await safe_edit_message(query, scheduler_text(), reply_markup=scheduler_menu_markup())
+        elif action == "start_job":
+            cfg = load_scheduler_config()
+            cfg["enabled"] = True
+            cfg["nextRunTs"] = time.time() + cfg["intervalMinutes"] * 60
+            save_scheduler_config(cfg)
+            ensure_scheduler_task(context.application)
+            await safe_answer_query(query, "▶️ Scheduler started (24/7 IST)!")
+            await safe_edit_message(query, scheduler_text(), reply_markup=scheduler_menu_markup())
+        elif action == "stop_job":
+            cfg = load_scheduler_config()
+            cfg["enabled"] = False
+            cfg["nextRunTs"] = None
+            save_scheduler_config(cfg)
+            stop_scheduler_task(context.application)
+            if context.application.bot_data.get("scheduler_scanning"):
+                await _trigger_stop(context)
+            await safe_answer_query(query, "⏹ Scheduler stopped.")
+            await safe_edit_message(query, scheduler_text(), reply_markup=scheduler_menu_markup())
+        elif action == "run_now":
+            await safe_answer_query(query, "⚡ Triggering scheduler scan now…")
+            context.application.create_task(run_scheduled_scan_once(context.application, trigger="manual_now"))
+        elif action == "search":
+            context.user_data["awaiting"] = "sched_search"
+            await safe_answer_query(query)
+            await safe_edit_message(
+                query,
+                "🔎 <b>Scheduler Matching Words</b>\n\n"
+                "Send a single word/phrase OR <b>multiple lines</b> (one per line), e.g.:\n"
+                "<code>jiomart shipment\nbigbasketeer</code>\n\nSend /cancel to abort.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Scheduler", callback_data="sched:menu")]]),
+            )
+        elif action == "days_menu":
+            await safe_answer_query(query)
+            await safe_edit_message(query, "🕒 <b>Scheduler Recency Window</b> (UTC):", reply_markup=sched_recency_menu_markup())
+        elif action == "custom_range":
+            context.user_data["awaiting"] = "sched_custom_range"
+            await safe_answer_query(query)
+            await safe_edit_message(
+                query,
+                "⏱ <b>Scheduler Custom Date &amp; Time Range (UTC)</b>\n\n"
+                "Send a range like:\n<code>2026-11-20 to 2026-11-26</code>\n"
+                "or with time:\n<code>2026-11-20 00:00 to 2026-11-26 23:59</code>\n\nSend /cancel to abort.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Scheduler", callback_data="sched:menu")]]),
+            )
+        elif action.startswith("days:"):
+            val = int(action.split(":", 1)[1])
+            cfg = load_scheduler_config()
+            cfg["days"] = int(clamp_number(val, DEFAULT_DAYS, 0, 30))
+            cfg["recencyMode"] = "days"
+            save_scheduler_config(cfg)
+            await safe_answer_query(query, f"✅ {recency_label(cfg)}")
+            await safe_edit_message(query, scheduler_text(), reply_markup=scheduler_menu_markup())
+        elif action == "workers_menu":
+            await safe_answer_query(query)
+            await safe_edit_message(query, f"👷 <b>Scheduler Workers</b> (1–{MAX_WORKERS}):", reply_markup=sched_workers_menu_markup())
+        elif action.startswith("workers:"):
+            val = int(action.split(":", 1)[1])
+            cfg = load_scheduler_config()
+            cfg["workers"] = int(clamp_number(val, DEFAULT_WORKERS, 1, MAX_WORKERS))
+            save_scheduler_config(cfg)
+            await safe_answer_query(query, f"✅ Workers: {cfg['workers']}")
+            await safe_edit_message(query, scheduler_text(), reply_markup=scheduler_menu_markup())
+        elif action == "timeout_menu":
+            await safe_answer_query(query)
+            await safe_edit_message(query, "⏱ <b>Scheduler Max Read Time</b>:", reply_markup=sched_timeout_menu_markup())
+        elif action.startswith("timeout:"):
+            val = int(action.split(":", 1)[1])
+            cfg = load_scheduler_config()
+            cfg["timeoutSeconds"] = int(clamp_number(val, DEFAULT_TIMEOUT_SECONDS, 20, MAX_TIMEOUT_SECONDS))
+            save_scheduler_config(cfg)
+            await safe_answer_query(query, f"✅ Timeout: {cfg['timeoutSeconds']}s")
+            await safe_edit_message(query, scheduler_text(), reply_markup=scheduler_menu_markup())
+        elif action == "interval_menu":
+            await safe_answer_query(query)
+            await safe_edit_message(query, "⏱ <b>Select Run Interval</b>:", reply_markup=sched_interval_menu_markup())
+        elif action == "custom_interval":
+            context.user_data["awaiting"] = "sched_custom_interval"
+            await safe_answer_query(query)
+            await safe_edit_message(
+                query,
+                "✏️ <b>Custom Interval</b>\nSend e.g. <code>20m</code>, <code>30m</code>, <code>1h</code>, <code>2h</code> (5m–24h).\nSend /cancel to abort.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Scheduler", callback_data="sched:menu")]]),
+            )
+        elif action.startswith("interval:"):
+            mins = int(action.split(":", 1)[1])
+            cfg = load_scheduler_config()
+            cfg["intervalMinutes"] = int(clamp_number(mins, 30, 5, 1440))
+            if cfg.get("enabled"):
+                cfg["nextRunTs"] = time.time() + cfg["intervalMinutes"] * 60
+            save_scheduler_config(cfg)
+            await safe_answer_query(query, f"✅ {format_interval_label(cfg['intervalMinutes'])}")
+            await safe_edit_message(query, scheduler_text(), reply_markup=scheduler_menu_markup())
+        elif action == "hours_menu":
+            await safe_answer_query(query)
+            await safe_edit_message(query, f"🇮🇳 <b>IST Active Hours</b>\nNow: <b>{esc(ist_short_str())}</b>", reply_markup=sched_hours_menu_markup())
+        elif action == "custom_hours":
+            context.user_data["awaiting"] = "sched_custom_hours"
+            await safe_answer_query(query)
+            await safe_edit_message(
+                query,
+                "🇮🇳 <b>Custom IST Active Hours</b>\nSend <code>24/7</code> or a range like <code>08:30-23:30</code>.\nSend /cancel to abort.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Scheduler", callback_data="sched:menu")]]),
+            )
+        elif action.startswith("hours:"):
+            ah = action.split(":", 1)[1]
+            cfg = load_scheduler_config()
+            cfg["activeHours"] = ah
+            save_scheduler_config(cfg)
+            await safe_answer_query(query, f"✅ Active: {ah} IST")
+            await safe_edit_message(query, scheduler_text(), reply_markup=scheduler_menu_markup())
+        elif action == "clear_bucket":
+            cleared = clear_scheduler_bucket()
+            await safe_answer_query(query, f"🗑 Cleared {cleared} device(s) from bucket!", show_alert=True)
+            await safe_edit_message(query, scheduler_text(), reply_markup=scheduler_menu_markup())
+        elif action == "logs":
+            await safe_answer_query(query)
+            txt, mk = scheduler_logs_text_and_markup()
+            await safe_edit_message(query, txt, reply_markup=mk)
+        elif action.startswith("logdata:"):
+            idx_real = int(action.split(":", 1)[1])
+            logs = load_scheduler_logs()
+            if not (0 <= idx_real < len(logs)):
+                await safe_answer_query(query, "Log entry no longer available.", show_alert=True)
+                return
+            await safe_answer_query(query)
+            entry = logs[idx_real]
+            hits = entry.get("hits", [])
+            if not hits:
+                await safe_edit_message(
+                    query,
+                    f"📊 <b>Run Data</b> ({esc(entry.get('startedAt', '?'))})\n\n<i>No new hits found in this run.</i>",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Logs", callback_data="sched:logs")]]),
+                )
+                return
+            blocks = [f"📊 <b>Run Data — {esc(entry.get('startedAt', '?'))}</b> ({len(hits)} hit(s))\n"]
+            for h in hits[:30]:
+                amts = h.get("amounts") or []
+                amt_s = f"\namount (<code>{esc(', '.join(amts))}</code>)" if amts else ""
+                blocks.append(f"<code>{esc(h.get('url', ''))}</code>\n<code>{esc(h.get('deviceId', ''))}</code>{amt_s}")
+            if len(hits) > 30:
+                blocks.append(f"\n<i>Showing first 30 of {len(hits)} hits.</i>")
+            await safe_edit_message(
+                query,
+                "\n\n".join(blocks)[:4000],
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Logs", callback_data="sched:logs")]]),
+            )
+        else:
+            await safe_answer_query(query)
     elif kind == "filter":
         context.user_data.pop("awaiting", None)
         results = context.application.bot_data.get("last_results")
@@ -2299,6 +3135,8 @@ async def post_init(application: Application):
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
     log.info("health server listening on port %s", PORT)
+    if load_scheduler_config().get("enabled"):
+        ensure_scheduler_task(application)
 
 
 def main():
@@ -2324,6 +3162,7 @@ def main():
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("settings", cmd_settings))
+    app.add_handler(CommandHandler("scheduler", cmd_scheduler))
     app.add_handler(CommandHandler("scan", cmd_scan))
     app.add_handler(CommandHandler("add", cmd_add))
     app.add_handler(CommandHandler("list", cmd_list))
