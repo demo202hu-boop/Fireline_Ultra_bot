@@ -174,12 +174,12 @@ PORT = int(os.environ.get("PORT", "8080"))
 # use fast C json.loads() + multi-core scanning; larger ones stream cleanly.
 MAX_BYTES_MB = int(os.environ.get("MAX_BYTES_MB", "0"))
 MAX_BYTES = MAX_BYTES_MB * 1024 * 1024 if MAX_BYTES_MB > 0 else 0
-RAM_PARSE_LIMIT_MB = int(os.environ.get("RAM_PARSE_LIMIT_MB", "250"))
+RAM_PARSE_LIMIT_MB = int(os.environ.get("RAM_PARSE_LIMIT_MB", "450"))
 RAM_PARSE_LIMIT = RAM_PARSE_LIMIT_MB * 1024 * 1024
 STREAM_ENTRY_LIMIT = 2 * 1024 * 1024  # max 2 MB per buffered sub-object in streaming mode
 MAX_CONCURRENT_HEAVY = max(1, int(os.environ.get("MAX_CONCURRENT_HEAVY", "48")))
 CPU_WORKERS = max(1, min((os.cpu_count() or 4) - 1, 6))
-CHUNK = 256 * 1024
+CHUNK = 512 * 1024
 TELEGRAM_MAX_DOC_BYTES = 45 * 1024 * 1024  # stay safely under 50 MB Bot API limit
 LIST_PAGE_SIZE = 25
 
@@ -967,7 +967,10 @@ def _pack_matches_result(matches: list[dict]) -> tuple[list[dict], str]:
 
 
 def _trim_process_memory() -> None:
-    """Force GC and return freed heap pages to Linux OS (prevents RSS bloat in workers)."""
+    """Only trim heap back to Linux OS when process RSS exceeds 11 GB (lets bot utilize ~10 GB RAM)."""
+    rss = get_ram_mb()
+    if rss is not None and rss < 11000:
+        return
     gc.collect()
     try:
         import ctypes
