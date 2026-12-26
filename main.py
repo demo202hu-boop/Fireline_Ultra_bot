@@ -178,7 +178,7 @@ RAM_PARSE_LIMIT_MB = int(os.environ.get("RAM_PARSE_LIMIT_MB", "150"))
 RAM_PARSE_LIMIT = RAM_PARSE_LIMIT_MB * 1024 * 1024
 STREAM_ENTRY_LIMIT = 2 * 1024 * 1024  # max 2 MB per buffered sub-object in streaming mode
 MAX_CONCURRENT_HEAVY = max(1, int(os.environ.get("MAX_CONCURRENT_HEAVY", "16")))
-CPU_WORKERS = max(2, min(os.cpu_count() or 4, 8))
+CPU_WORKERS = max(1, min((os.cpu_count() or 4) - 1, 6))
 CHUNK = 256 * 1024
 TELEGRAM_MAX_DOC_BYTES = 45 * 1024 * 1024  # stay safely under 50 MB Bot API limit
 LIST_PAGE_SIZE = 25
@@ -957,14 +957,23 @@ class _StreamJsonScanner:
         return not self._in_win_full()
 
 
+def _pack_matches_result(matches: list[dict]) -> tuple[list[dict], str]:
+    """Return (slim_matches, serialized_full_matches_json) to avoid pickling huge nested dicts."""
+    if not matches:
+        return [], "[]"
+    slim = _slim_matches(matches)
+    matches_json = json.dumps(matches, ensure_ascii=False)
+    return slim, matches_json
+
+
 def _parse_and_find_matches_bytes(
     raw: bytes,
     search: str,
     days: int,
     custom_start: Optional[float],
     custom_end: Optional[float],
-) -> list[dict]:
-    """Decode UTF-8, parse JSON, and run find_matches() (safe for ProcessPoolExecutor)."""
+) -> tuple[list[dict], str]:
+    """Decode UTF-8, parse JSON, run find_matches(), and pre-pack results (safe for ProcessPoolExecutor)."""
     text = raw.decode("utf-8", "replace")
     del raw
     try:
@@ -973,7 +982,9 @@ def _parse_and_find_matches_bytes(
         raise ValueError("Firebase returned an invalid JSON response.")
     finally:
         del text
-    return find_matches(payload, search, days, custom_start, custom_end)
+    matches = find_matches(payload, search, days, custom_start, custom_end)
+    del payload
+    return _pack_matches_result(matches)
 
 
 async def fetch_and_scan_json(url: str, timeout_seconds: float, search: str, days: int,
@@ -981,7 +992,7 @@ async def fetch_and_scan_json(url: str, timeout_seconds: float, search: str, day
                               custom_start: Optional[float] = None,
                               custom_end: Optional[float] = None,
                               heavy_sem: Optional[asyncio.Semaphore] = None,
-                              cpu_pool: Optional[ProcessPoolExecutor] = None) -> tuple[list[dict], int]:
+                              cpu_pool: Optional[ProcessPoolExecutor] = None) -> tuple[list[dict], str, int]:
     """Fetch full DB JSON; auto-switches to low-RAM streaming if payload > RAM_PARSE_LIMIT."""
     timeout = aiohttp.ClientTimeout(total=timeout_seconds)
     owns_session = session is None
@@ -1006,7 +1017,8 @@ async def fetch_and_scan_json(url: str, timeout_seconds: float, search: str, day
                     if MAX_BYTES > 0 and total > MAX_BYTES:
                         chunks.clear()
                         if scanner and scanner.matches:
-                            return scanner.matches, total
+                            slim, mjson = _pack_matches_result(scanner.matches)
+                            return slim, mjson, total
                         raise SlowReadError()
 
                     if not switched_to_stream:
@@ -1022,19 +1034,22 @@ async def fetch_and_scan_json(url: str, timeout_seconds: float, search: str, day
                                 keep_going = scanner.feed(decoder.decode(c, final=False))
                                 if not keep_going:
                                     chunks.clear()
-                                    return scanner.matches, total
+                                    slim, mjson = _pack_matches_result(scanner.matches)
+                                    return slim, mjson, total
                             chunks.clear()
                     else:
                         assert scanner is not None and decoder is not None
                         keep_going = scanner.feed(decoder.decode(chunk, final=False))
                         if not keep_going:
-                            return scanner.matches, total
+                            slim, mjson = _pack_matches_result(scanner.matches)
+                            return slim, mjson, total
                         await asyncio.sleep(0)
 
                 if switched_to_stream:
                     assert scanner is not None and decoder is not None
                     scanner.feed(decoder.decode(b"", final=True))
-                    return scanner.matches, total
+                    slim, mjson = _pack_matches_result(scanner.matches)
+                    return slim, mjson, total
 
                 if heavy_sem is not None and total > 4 * 1024 * 1024 and not sem_acquired:
                     await heavy_sem.acquire()
@@ -1042,18 +1057,18 @@ async def fetch_and_scan_json(url: str, timeout_seconds: float, search: str, day
 
                 raw = b"".join(chunks)
                 chunks.clear()
-                if total >= 16 * 1024 and cpu_pool is not None:
+                if total >= 128 * 1024 and cpu_pool is not None:
                     loop = asyncio.get_running_loop()
-                    matches = await loop.run_in_executor(
+                    slim, mjson = await loop.run_in_executor(
                         cpu_pool, _parse_and_find_matches_bytes,
                         raw, search, days, custom_start, custom_end,
                     )
                 else:
-                    matches = _parse_and_find_matches_bytes(
+                    slim, mjson = _parse_and_find_matches_bytes(
                         raw, search, days, custom_start, custom_end,
                     )
                 del raw
-                return matches, total
+                return slim, mjson, total
             finally:
                 if sem_acquired and heavy_sem is not None:
                     heavy_sem.release()
@@ -1178,57 +1193,58 @@ async def scan_one(idx: int, url: str, search: str, days: int, timeout_seconds: 
                    heavy_sem: Optional[asyncio.Semaphore] = None,
                    custom_start: Optional[float] = None,
                    custom_end: Optional[float] = None,
-                   cpu_pool: Optional[ProcessPoolExecutor] = None) -> tuple[ScanResult, list[dict]]:
+                   cpu_pool: Optional[ProcessPoolExecutor] = None) -> tuple[ScanResult, str]:
     # scanOne() in scan.ts
     started = time.monotonic()
     base = ScanResult(id=f"{int(time.time()*1000)}-{idx}", url=url, host=safe_host(url), status="scanning")
     await on_status(base)
     probe_ms = 0
-    full_matches: list[dict] = []
     payload = None
     try:
         probe_started = time.monotonic()
-        for attempt in range(3):
+        for attempt in range(2):
             try:
                 await fetch_json(endpoint_for(url, shallow=True), timeout_seconds, "probe", session=session)
                 break
-            except ConnectionError:
-                if attempt == 2:
+            except ConnectionError as ce:
+                msg_low = str(ce).lower()
+                if attempt == 1 or any(k in msg_low for k in ("enotfound", "name or service not known", "no address associated")):
                     raise
-                await asyncio.sleep(0.3 * (attempt + 1))
+                await asyncio.sleep(0.15)
         probe_ms = int((time.monotonic() - probe_started) * 1000)
         base.probeMs = probe_ms
         base.status = "loading"
         base.message = "Connection confirmed. Loading full database data…"
         await on_status(base)
-        for attempt in range(3):
+        for attempt in range(2):
             try:
-                full_matches, nbytes = await fetch_and_scan_json(
+                slim_matches, matches_json, nbytes = await fetch_and_scan_json(
                     endpoint_for(url), timeout_seconds, search, days,
                     session=session, custom_start=custom_start, custom_end=custom_end,
                     heavy_sem=heavy_sem, cpu_pool=cpu_pool,
                 )
                 break
-            except ConnectionError:
-                if attempt == 2:
+            except ConnectionError as ce:
+                msg_low = str(ce).lower()
+                if attempt == 1 or any(k in msg_low for k in ("enotfound", "name or service not known", "no address associated")):
                     raise
-                await asyncio.sleep(0.3 * (attempt + 1))
-        base.status = "found" if full_matches else "empty"
-        base.matches = _slim_matches(full_matches)
+                await asyncio.sleep(0.15)
+        base.status = "found" if slim_matches else "empty"
+        base.matches = slim_matches
         base.bytes = nbytes
-        base.message = (f"{len(full_matches)} match{'es' if len(full_matches) != 1 else ''} found"
-                        if full_matches else "Reachable and scanned. No matching records found.")
-        return base, full_matches
+        base.message = (f"{len(slim_matches)} match{'es' if len(slim_matches) != 1 else ''} found"
+                        if slim_matches else "Reachable and scanned. No matching records found.")
+        return base, matches_json
     except asyncio.CancelledError:
         base.status = "stopped"
         base.message = "Stopped by user."
         base.probeMs = probe_ms
-        return base, []
+        return base, "[]"
     except Exception as exc:
         status, message = classify_error(exc)
         base.status, base.message = status, message
         base.probeMs = probe_ms
-        return base, []
+        return base, "[]"
     finally:
         if payload is not None:
             del payload
@@ -1270,19 +1286,18 @@ async def run_scan(targets: list[str], search: str, days: int, workers: int, tim
     async def on_status(result: ScanResult):
         await progress_cb(result)
 
-    async def persist_line(res: ScanResult, full_matches: list[dict]):
-        record_obj = {
+    async def persist_line(res: ScanResult, matches_json: str):
+        meta = json.dumps({
             "id": res.id,
             "url": res.url,
             "host": res.host,
             "status": res.status,
             "duration": res.duration,
-            "matches": full_matches,
             "message": res.message,
             "bytes": res.bytes,
             "probeMs": res.probeMs,
-        }
-        line = json.dumps(record_obj, ensure_ascii=False) + "\n"
+        }, ensure_ascii=False)
+        line = f'{meta[:-1]}, "matches": {matches_json}}}\n'
         async with file_lock:
             stream_fh.write(line)
 
@@ -1294,14 +1309,14 @@ async def run_scan(targets: list[str], search: str, days: int, workers: int, tim
                     return
                 idx, url = queue[cursor]
                 cursor += 1
-            res, full_matches = await scan_one(
+            res, matches_json = await scan_one(
                 idx, url, search, days, timeout_seconds, on_status,
                 session=session, heavy_sem=heavy_sem,
                 custom_start=custom_start, custom_end=custom_end,
                 cpu_pool=cpu_pool,
             )
-            await persist_line(res, full_matches)
-            del full_matches
+            await persist_line(res, matches_json)
+            del matches_json
             async with lock:
                 results.append(res)
                 seen_urls.add(res.url)
@@ -1353,7 +1368,7 @@ async def run_scan(targets: list[str], search: str, days: int, workers: int, tim
                         message="Stopped by user before scan reached this target.",
                     )
                     results.append(stopped_res)
-                    await persist_line(stopped_res, [])
+                    await persist_line(stopped_res, "[]")
     finally:
         stream_fh.flush()
         stream_fh.close()
