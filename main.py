@@ -174,7 +174,7 @@ PORT = int(os.environ.get("PORT", "8080"))
 # use fast C json.loads() + multi-core scanning; larger ones stream cleanly.
 MAX_BYTES_MB = int(os.environ.get("MAX_BYTES_MB", "0"))
 MAX_BYTES = MAX_BYTES_MB * 1024 * 1024 if MAX_BYTES_MB > 0 else 0
-RAM_PARSE_LIMIT_MB = int(os.environ.get("RAM_PARSE_LIMIT_MB", "150"))
+RAM_PARSE_LIMIT_MB = int(os.environ.get("RAM_PARSE_LIMIT_MB", "500"))
 RAM_PARSE_LIMIT = RAM_PARSE_LIMIT_MB * 1024 * 1024
 STREAM_ENTRY_LIMIT = 2 * 1024 * 1024  # max 2 MB per buffered sub-object in streaming mode
 MAX_CONCURRENT_HEAVY = max(1, int(os.environ.get("MAX_CONCURRENT_HEAVY", "16")))
@@ -1039,11 +1039,10 @@ async def fetch_and_scan_json(url: str, timeout_seconds: float, search: str, day
                             chunks.clear()
                     else:
                         assert scanner is not None and decoder is not None
-                        keep_going = scanner.feed(decoder.decode(chunk, final=False))
+                        keep_going = await asyncio.to_thread(scanner.feed, decoder.decode(chunk, final=False))
                         if not keep_going:
                             slim, mjson = _pack_matches_result(scanner.matches)
                             return slim, mjson, total
-                        await asyncio.sleep(0)
 
                 if switched_to_stream:
                     assert scanner is not None and decoder is not None
@@ -2455,11 +2454,13 @@ async def start_scan(update: Update, context: ContextTypes.DEFAULT_TYPE, needle:
                     break
                 url, devs = item
                 try:
-                    for start in range(0, len(devs), 60):
-                        part_devs = devs[start:start + 60]
+                    for start in range(0, len(devs), 40):
+                        part_devs = devs[start:start + 40]
                         dev_lines = "\n".join(
-                            f"<code>{esc(d)}</code>" + (f" ({cnt} hits)" if cnt > 1 else "")
-                            for d, cnt in part_devs
+                            f"<code>{esc(d)}</code>"
+                            + (f" ({cnt} hits)" if cnt > 1 else "")
+                            + (f"\namount (<code>{esc(', '.join(amts))}</code>)" if amts else "")
+                            for d, cnt, amts in part_devs
                         )
                         await safe_reply(update, f"<code>{esc(url)}</code>\n{dev_lines}")
                         await asyncio.sleep(0.35)
@@ -2501,11 +2502,11 @@ async def start_scan(update: Update, context: ContextTypes.DEFAULT_TYPE, needle:
                     live_counts[result.status] += 1
                 if result is not None and result.status == "found":
                     devs = [
-                        (d, cnt) for d, cnt in _extract_inwindow_device_counts(result.matches)
+                        (d, cnt, amts) for d, cnt, amts in _extract_inwindow_device_hits(result.matches)
                         if (result.url, d) not in seen_live_hits
                     ]
                     if devs:
-                        for d, _cnt in devs:
+                        for d, _cnt, _amts in devs:
                             seen_live_hits.add((result.url, d))
                         hit_queue.put_nowait((result.url, devs))
             now = time.monotonic()
@@ -2560,7 +2561,7 @@ async def start_scan(update: Update, context: ContextTypes.DEFAULT_TYPE, needle:
                 f"Scanned {len(results)} / {len(targets)} targets in {elapsed:.1f}s. Generating TXT &amp; JSON outputs…",
             )
 
-        finalize_scan_outputs(targets, search, days, workers, timeout_seconds, elapsed, was_stopped, win_label)
+        await asyncio.to_thread(finalize_scan_outputs, targets, search, days, workers, timeout_seconds, elapsed, was_stopped, win_label)
 
         context.application.bot_data["last_results"] = results
         context.application.bot_data["last_search"] = search
