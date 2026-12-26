@@ -167,7 +167,7 @@ def pe(key: str, fallback: str) -> str:
 def _strip_tg_emojis(text: str) -> str:
     return _TG_EMOJI_STRIP_RE.sub(r"\1", text)
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "8490710654:AAGndKLOh8kMArhCqYYiqnIHovngCH3xv3g").strip()
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "8490710654:AAFWsCQKt-VH19FH9DPcMzwQGMEd6jBX9xE").strip()
 OWNER_ID = int(os.environ["OWNER_ID"]) if os.environ.get("OWNER_ID", "").strip().isdigit() else 0
 PORT = int(os.environ.get("PORT", "8080"))
 # Unlimited by default (MAX_BYTES_MB=0); payloads <= RAM_PARSE_LIMIT_MB (150 MB)
@@ -178,7 +178,7 @@ RAM_PARSE_LIMIT_MB = int(os.environ.get("RAM_PARSE_LIMIT_MB", "150"))
 RAM_PARSE_LIMIT = RAM_PARSE_LIMIT_MB * 1024 * 1024
 STREAM_ENTRY_LIMIT = 2 * 1024 * 1024  # max 2 MB per buffered sub-object in streaming mode
 MAX_CONCURRENT_HEAVY = max(1, int(os.environ.get("MAX_CONCURRENT_HEAVY", "16")))
-CPU_WORKERS = max(1, min(os.cpu_count() or 4, 8))
+CPU_WORKERS = max(2, min(os.cpu_count() or 4, 8))
 CHUNK = 256 * 1024
 TELEGRAM_MAX_DOC_BYTES = 45 * 1024 * 1024  # stay safely under 50 MB Bot API limit
 LIST_PAGE_SIZE = 25
@@ -1042,15 +1042,10 @@ async def fetch_and_scan_json(url: str, timeout_seconds: float, search: str, day
 
                 raw = b"".join(chunks)
                 chunks.clear()
-                if total >= 1024 * 1024 and cpu_pool is not None:
+                if total >= 16 * 1024 and cpu_pool is not None:
                     loop = asyncio.get_running_loop()
                     matches = await loop.run_in_executor(
                         cpu_pool, _parse_and_find_matches_bytes,
-                        raw, search, days, custom_start, custom_end,
-                    )
-                elif total >= 256 * 1024:
-                    matches = await asyncio.to_thread(
-                        _parse_and_find_matches_bytes,
                         raw, search, days, custom_start, custom_end,
                     )
                 else:
