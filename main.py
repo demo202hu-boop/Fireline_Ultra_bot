@@ -167,7 +167,7 @@ def pe(key: str, fallback: str) -> str:
 def _strip_tg_emojis(text: str) -> str:
     return _TG_EMOJI_STRIP_RE.sub(r"\1", text)
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "8490710654:AAFWsCQKt-VH19FH9DPcMzwQGMEd6jBX9xE").strip()
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "8490710654:AAGndKLOh8kMArhCqYYiqnIHovngCH3xv3g").strip()
 OWNER_ID = int(os.environ["OWNER_ID"]) if os.environ.get("OWNER_ID", "").strip().isdigit() else 0
 PORT = int(os.environ.get("PORT", "8080"))
 # Unlimited by default (MAX_BYTES_MB=0); payloads <= RAM_PARSE_LIMIT_MB (150 MB)
