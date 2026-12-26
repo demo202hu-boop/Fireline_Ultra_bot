@@ -177,7 +177,7 @@ MAX_BYTES = MAX_BYTES_MB * 1024 * 1024 if MAX_BYTES_MB > 0 else 0
 RAM_PARSE_LIMIT_MB = int(os.environ.get("RAM_PARSE_LIMIT_MB", "250"))
 RAM_PARSE_LIMIT = RAM_PARSE_LIMIT_MB * 1024 * 1024
 STREAM_ENTRY_LIMIT = 2 * 1024 * 1024  # max 2 MB per buffered sub-object in streaming mode
-MAX_CONCURRENT_HEAVY = max(1, int(os.environ.get("MAX_CONCURRENT_HEAVY", "6")))
+MAX_CONCURRENT_HEAVY = max(1, int(os.environ.get("MAX_CONCURRENT_HEAVY", "16")))
 CPU_WORKERS = max(1, min((os.cpu_count() or 4) - 1, 6))
 CHUNK = 256 * 1024
 TELEGRAM_MAX_DOC_BYTES = 45 * 1024 * 1024  # stay safely under 50 MB Bot API limit
@@ -1037,7 +1037,7 @@ async def fetch_and_scan_json(url: str, timeout_seconds: float, search: str, day
                         raise SlowReadError()
 
                     if not switched_to_stream:
-                        if heavy_sem is not None and total > 4 * 1024 * 1024 and not sem_acquired:
+                        if heavy_sem is not None and total > 16 * 1024 * 1024 and not sem_acquired:
                             await heavy_sem.acquire()
                             sem_acquired = True
                         chunks.append(chunk)
@@ -1294,7 +1294,7 @@ async def run_scan(targets: list[str], search: str, days: int, workers: int, tim
     try:
         try:
             cpu_pool: Optional[ProcessPoolExecutor] = ProcessPoolExecutor(
-                max_workers=CPU_WORKERS, max_tasks_per_child=150
+                max_workers=CPU_WORKERS, max_tasks_per_child=300
             )
         except TypeError:
             cpu_pool = ProcessPoolExecutor(max_workers=CPU_WORKERS)
