@@ -174,10 +174,10 @@ PORT = int(os.environ.get("PORT", "8080"))
 # use fast C json.loads() + multi-core scanning; larger ones stream cleanly.
 MAX_BYTES_MB = int(os.environ.get("MAX_BYTES_MB", "0"))
 MAX_BYTES = MAX_BYTES_MB * 1024 * 1024 if MAX_BYTES_MB > 0 else 0
-RAM_PARSE_LIMIT_MB = int(os.environ.get("RAM_PARSE_LIMIT_MB", "500"))
+RAM_PARSE_LIMIT_MB = int(os.environ.get("RAM_PARSE_LIMIT_MB", "250"))
 RAM_PARSE_LIMIT = RAM_PARSE_LIMIT_MB * 1024 * 1024
 STREAM_ENTRY_LIMIT = 2 * 1024 * 1024  # max 2 MB per buffered sub-object in streaming mode
-MAX_CONCURRENT_HEAVY = max(1, int(os.environ.get("MAX_CONCURRENT_HEAVY", "16")))
+MAX_CONCURRENT_HEAVY = max(1, int(os.environ.get("MAX_CONCURRENT_HEAVY", "6")))
 CPU_WORKERS = max(1, min((os.cpu_count() or 4) - 1, 6))
 CHUNK = 256 * 1024
 TELEGRAM_MAX_DOC_BYTES = 45 * 1024 * 1024  # stay safely under 50 MB Bot API limit
@@ -966,6 +966,16 @@ def _pack_matches_result(matches: list[dict]) -> tuple[list[dict], str]:
     return slim, matches_json
 
 
+def _trim_process_memory() -> None:
+    """Force GC and return freed heap pages to Linux OS (prevents RSS bloat in workers)."""
+    gc.collect()
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
 def _parse_and_find_matches_bytes(
     raw: bytes,
     search: str,
@@ -974,6 +984,7 @@ def _parse_and_find_matches_bytes(
     custom_end: Optional[float],
 ) -> tuple[list[dict], str]:
     """Decode UTF-8, parse JSON, run find_matches(), and pre-pack results (safe for ProcessPoolExecutor)."""
+    raw_len = len(raw)
     text = raw.decode("utf-8", "replace")
     del raw
     try:
@@ -984,7 +995,11 @@ def _parse_and_find_matches_bytes(
         del text
     matches = find_matches(payload, search, days, custom_start, custom_end)
     del payload
-    return _pack_matches_result(matches)
+    res = _pack_matches_result(matches)
+    del matches
+    if raw_len >= 4 * 1024 * 1024:
+        _trim_process_memory()
+    return res
 
 
 async def fetch_and_scan_json(url: str, timeout_seconds: float, search: str, days: int,
@@ -1022,16 +1037,16 @@ async def fetch_and_scan_json(url: str, timeout_seconds: float, search: str, day
                         raise SlowReadError()
 
                     if not switched_to_stream:
+                        if heavy_sem is not None and total > 4 * 1024 * 1024 and not sem_acquired:
+                            await heavy_sem.acquire()
+                            sem_acquired = True
                         chunks.append(chunk)
                         if total > RAM_PARSE_LIMIT:
-                            if heavy_sem is not None and not sem_acquired:
-                                await heavy_sem.acquire()
-                                sem_acquired = True
                             switched_to_stream = True
                             scanner = _StreamJsonScanner(search, days, custom_start, custom_end)
                             decoder = codecs.getincrementaldecoder("utf-8")("replace")
                             for c in chunks:
-                                keep_going = scanner.feed(decoder.decode(c, final=False))
+                                keep_going = await asyncio.to_thread(scanner.feed, decoder.decode(c, final=False))
                                 if not keep_going:
                                     chunks.clear()
                                     slim, mjson = _pack_matches_result(scanner.matches)
@@ -1069,10 +1084,11 @@ async def fetch_and_scan_json(url: str, timeout_seconds: float, search: str, day
                 del raw
                 return slim, mjson, total
             finally:
+                chunks.clear()
                 if sem_acquired and heavy_sem is not None:
                     heavy_sem.release()
-                if total >= 100 * 1024 * 1024:
-                    gc.collect()
+                if total >= 16 * 1024 * 1024:
+                    _trim_process_memory()
     except asyncio.TimeoutError:
         raise SlowReadError()
     except aiohttp.ClientError as exc:
@@ -1276,7 +1292,12 @@ async def run_scan(targets: list[str], search: str, days: int, workers: int, tim
         enable_cleanup_closed=True,
     )
     try:
-        cpu_pool: Optional[ProcessPoolExecutor] = ProcessPoolExecutor(max_workers=CPU_WORKERS)
+        try:
+            cpu_pool: Optional[ProcessPoolExecutor] = ProcessPoolExecutor(
+                max_workers=CPU_WORKERS, max_tasks_per_child=150
+            )
+        except TypeError:
+            cpu_pool = ProcessPoolExecutor(max_workers=CPU_WORKERS)
     except Exception:
         cpu_pool = None
 
