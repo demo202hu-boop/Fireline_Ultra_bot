@@ -177,7 +177,7 @@ MAX_BYTES = MAX_BYTES_MB * 1024 * 1024 if MAX_BYTES_MB > 0 else 0
 RAM_PARSE_LIMIT_MB = int(os.environ.get("RAM_PARSE_LIMIT_MB", "250"))
 RAM_PARSE_LIMIT = RAM_PARSE_LIMIT_MB * 1024 * 1024
 STREAM_ENTRY_LIMIT = 2 * 1024 * 1024  # max 2 MB per buffered sub-object in streaming mode
-MAX_CONCURRENT_HEAVY = max(1, int(os.environ.get("MAX_CONCURRENT_HEAVY", "16")))
+MAX_CONCURRENT_HEAVY = max(1, int(os.environ.get("MAX_CONCURRENT_HEAVY", "48")))
 CPU_WORKERS = max(1, min((os.cpu_count() or 4) - 1, 6))
 CHUNK = 256 * 1024
 TELEGRAM_MAX_DOC_BYTES = 45 * 1024 * 1024  # stay safely under 50 MB Bot API limit
@@ -997,7 +997,7 @@ def _parse_and_find_matches_bytes(
     del payload
     res = _pack_matches_result(matches)
     del matches
-    if raw_len >= 4 * 1024 * 1024:
+    if raw_len >= 64 * 1024 * 1024:
         _trim_process_memory()
     return res
 
@@ -1009,7 +1009,12 @@ async def fetch_and_scan_json(url: str, timeout_seconds: float, search: str, day
                               heavy_sem: Optional[asyncio.Semaphore] = None,
                               cpu_pool: Optional[ProcessPoolExecutor] = None) -> tuple[list[dict], str, int]:
     """Fetch full DB JSON; auto-switches to low-RAM streaming if payload > RAM_PARSE_LIMIT."""
-    timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+    timeout = aiohttp.ClientTimeout(
+        total=timeout_seconds,
+        connect=12,
+        sock_connect=10,
+        sock_read=min(float(timeout_seconds), 25.0),
+    )
     owns_session = session is None
     if owns_session:
         session = aiohttp.ClientSession(timeout=timeout)
@@ -1087,7 +1092,7 @@ async def fetch_and_scan_json(url: str, timeout_seconds: float, search: str, day
                 chunks.clear()
                 if sem_acquired and heavy_sem is not None:
                     heavy_sem.release()
-                if total >= 16 * 1024 * 1024:
+                if total >= 64 * 1024 * 1024:
                     _trim_process_memory()
     except asyncio.TimeoutError:
         raise SlowReadError()
@@ -1131,7 +1136,12 @@ async def fetch_json(url: str, timeout_seconds: float, phase: str,
                      session: Optional[aiohttp.ClientSession] = None):
     # fetchJson() in scan.ts: probe timeout = min(timeout, 20)
     total_timeout = min(timeout_seconds, 20) if phase == "probe" else timeout_seconds
-    timeout = aiohttp.ClientTimeout(total=total_timeout)
+    timeout = aiohttp.ClientTimeout(
+        total=total_timeout,
+        connect=10,
+        sock_connect=10,
+        sock_read=min(float(total_timeout), 15.0),
+    )
     owns_session = session is None
     if owns_session:
         session = aiohttp.ClientSession(timeout=timeout)
